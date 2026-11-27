@@ -57,6 +57,7 @@ USER_AGENT = "SourceOfTruthVerifier/5.1 (local plain-text research agent)"
 MIN_DOMAINS = 3
 MAX_DOMAINS = 5
 UNVERIFIED_TRUST = 30
+SYNTHESIS_TRUST = 40
 LLM_ONLY_TRUST = 20
 MAX_FETCH_BYTES = 262144  # 256 KiB hard cap per HTTP response
 
@@ -848,17 +849,86 @@ def fallback_llm_only(claim: str, thought: str) -> dict:
     }
 
 
-def compute_consensus(claim: str, thought: str, per_source: list[dict], meta: dict | None = None, multi_hop: bool = False) -> dict:
-    """Deterministic trust-weighted consensus across 3-5 source verdicts.
-    For multi-hop questions (split into >1 sub-queries), if individual sources
-    cover different halves of the question, uses the synthesized final_verdict."""
+def _norm_words(s: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", (s or "").lower())
+
+
+def is_quote_from_thought(quote: str, thought: str) -> bool:
+    """Return True if the LLM echoed its own Reasoning/thought as an evidence_quote."""
+    q_words = _norm_words(quote)
+    t_words = _norm_words(thought)
+    if len(q_words) < 3 or not t_words:
+        return False
+    q_str = " ".join(q_words)
+    t_str = " ".join(t_words)
+    if q_str in t_str or t_str in q_str:
+        return True
+    t_set = set(t_words)
+    overlap = sum(1 for w in q_words if w in t_set) / len(q_words)
+    return overlap >= 0.65
+
+
+def quote_match_score(quote: str, source_title: str, source_text: str) -> float:
+    """Deterministic grounding check: does QUOTE actually appear in SOURCE_TEXT?
+    Returns 0.0..1.0 (0.0 if ungrounded)."""
+    q_words = _norm_words(quote)
+    if len(q_words) < 4:
+        return 0.0
+    s_words = _norm_words(f"{source_title} {source_text}")
+    if not s_words:
+        return 0.0
+    q_str = " ".join(q_words)
+    s_str = " ".join(s_words)
+    if q_str in s_str:
+        return 1.0
+    # Require at least one contiguous 3-word phrase match + >= 70% token overlap
+    trigram_hit = any(" ".join(q_words[i:i + 3]) in s_str for i in range(len(q_words) - 2))
+    if not trigram_hit:
+        return 0.0
+    s_set = set(s_words)
+    overlap = sum(1 for w in q_words if w in s_set) / len(q_words)
+    return overlap if overlap >= 0.70 else 0.0
+
+
+def find_grounded_source(quote: str, thought: str, per_source: list[dict], evidence: list[dict], best_idx: int) -> tuple[dict | None, float]:
+    """Find which actual source (if any) genuinely contains QUOTE.
+    Prevents citation laundering (e.g. attributing LLM reasoning to Wikipedia)."""
+    if not quote or is_quote_from_thought(quote, thought):
+        return None, 0.0
+    # Check LLM's best_source_index first
+    if isinstance(best_idx, int) and 0 <= best_idx < len(evidence):
+        sc = quote_match_score(quote, evidence[best_idx]["title"], evidence[best_idx]["text"])
+        if sc >= 0.70:
+            return per_source[best_idx], sc
+    # Otherwise find whichever source ACTUALLY contains the quote
+    best_src = None
+    best_sc = 0.0
+    for idx, ev in enumerate(evidence):
+        sc = quote_match_score(quote, ev["title"], ev["text"])
+        if sc > best_sc:
+            best_sc = sc
+            best_src = per_source[idx]
+    return (best_src, best_sc) if best_sc >= 0.70 else (None, 0.0)
+
+
+def compute_consensus(claim: str, thought: str, per_source: list[dict], evidence: list[dict], meta: dict | None = None, multi_hop: bool = False) -> dict:
+    """Deterministic trust-weighted consensus with strict quote-grounding.
+    - Primary is the source that ACTUALLY grounded the quote (never just highest trust).
+    - If no single source grounds the quote (or multi-hop deduction from LLM reasoning),
+      honestly attributes the answer to local-llm (LLM_SYNTHESIS, trust=40, verified_backed=False)."""
     meta = meta or {}
     total_sources = len(per_source)
     verified_count = sum(1 for s in per_source if s["verified"])
     unverified_count = total_sources - verified_count
+    raw_quote = meta.get("evidence_quote", "")
+    bidx = meta.get("best_source_index", 0)
+    synth_v = meta.get("final_verdict", "UNCERTAIN")
+
+    # Deterministic quote grounding check against actual fetched source texts
+    grounded_src, _gscore = find_grounded_source(raw_quote, thought, per_source, evidence, bidx)
 
     voting = [s for s in per_source if s["verdict"] != "UNCERTAIN"]
-    if not voting:
+    if not voting and synth_v == "UNCERTAIN":
         best = per_source[0] if per_source else None
         return {
             "verdict": "UNCERTAIN",
@@ -871,7 +941,7 @@ def compute_consensus(claim: str, thought: str, per_source: list[dict], meta: di
             "source_domain": best["domain"] if best else "none",
             "source_url": best["url"] if best else "",
             "trust_score": best["trust"] if best else 0,
-            "evidence_quote": meta.get("evidence_quote", ""),
+            "evidence_quote": raw_quote if grounded_src else "",
             "summary": meta.get("summary") or "No decisive evidence found across checked sources.",
             "verified_count": verified_count,
             "unverified_count": unverified_count,
@@ -880,6 +950,31 @@ def compute_consensus(claim: str, thought: str, per_source: list[dict], meta: di
             "sources": per_source,
         }
 
+    # If the quote is NOT grounded in any fetched source (e.g. LLM echoed its own Reasoning
+    # or deduced a multi-hop conclusion), attribute honestly to LLM_SYNTHESIS!
+    if grounded_src is None:
+        final_v = synth_v if synth_v != "UNCERTAIN" else (voting[0]["verdict"] if voting else "UNCERTAIN")
+        return {
+            "verdict": final_v,
+            "consensus": "LLM_SYNTHESIS",
+            "confidence": 50 if final_v != "UNCERTAIN" else 0,
+            "verified_backed": False,
+            "thought": thought,
+            "valid_from": meta.get("valid_from"),
+            "valid_to": meta.get("valid_to"),
+            "source_domain": f"local-llm (synthesized from {total_sources} sources)",
+            "source_url": "",
+            "trust_score": SYNTHESIS_TRUST,
+            "evidence_quote": "",
+            "summary": meta.get("summary", ""),
+            "verified_count": verified_count,
+            "unverified_count": unverified_count,
+            "agreeing_count": len(voting),
+            "total_sources": total_sources,
+            "sources": per_source,
+        }
+
+    # Grounded direct citation path: deterministic trust-weighted consensus
     weights: dict[str, int] = {}
     for s in voting:
         weights[s["verdict"]] = weights.get(s["verdict"], 0) + int(s["trust"])
@@ -889,9 +984,8 @@ def compute_consensus(claim: str, thought: str, per_source: list[dict], meta: di
     win_share = win_weight / total_weight if total_weight > 0 else 0.0
 
     agreeing = [s for s in voting if s["verdict"] == winning_verdict]
-    agreeing.sort(key=lambda s: (not s["verified"], -s["trust"], s["domain"]))
     agreeing_count = len(agreeing)
-    verified_backed = any(s["verified"] for s in agreeing)
+    verified_backed = any(s["verified"] for s in agreeing) and grounded_src["verified"]
 
     if len(voting) == 1:
         consensus = "SINGLE_SOURCE"
@@ -902,29 +996,13 @@ def compute_consensus(claim: str, thought: str, per_source: list[dict], meta: di
     else:
         consensus = "CONFLICTED"
 
-    # Multi-hop synthesis: when a question was split into multiple sub-queries
-    # (e.g., Palico + Harkness test) and per-source votes don't form an AGREED/MAJORITY
-    # single-source vote, adopt the synthesized final_verdict backed by all voting sources.
-    synth_v = meta.get("final_verdict", "UNCERTAIN")
-    if multi_hop and consensus == "CONFLICTED" and synth_v != "UNCERTAIN":
-        winning_verdict = synth_v
-        consensus = "SYNTHESIZED"
-        agreeing = voting
-        agreeing_count = len(voting)
-        verified_backed = any(s["verified"] for s in voting)
-        win_share = 0.75
-
     coverage_factor = min(1.0, 0.65 + 0.12 * agreeing_count)
     confidence = int(round(win_share * 100 * coverage_factor))
     if not verified_backed:
         confidence = min(confidence, 50)
 
-    primary = agreeing[0]
-    bidx = meta.get("best_source_index")
-    if isinstance(bidx, int) and 0 <= bidx < len(per_source):
-        cand = per_source[bidx]
-        if (cand["verdict"] == winning_verdict or consensus == "SYNTHESIZED") and (cand["verified"] or not verified_backed):
-            primary = cand
+    # Primary is strictly the source that ACTUALLY grounded the quote!
+    primary = grounded_src
 
     return {
         "verdict": winning_verdict,
@@ -937,7 +1015,7 @@ def compute_consensus(claim: str, thought: str, per_source: list[dict], meta: di
         "source_domain": primary["domain"],
         "source_url": primary["url"],
         "trust_score": primary["trust"],
-        "evidence_quote": meta.get("evidence_quote", ""),
+        "evidence_quote": raw_quote,
         "summary": meta.get("summary", ""),
         "verified_count": verified_count,
         "unverified_count": unverified_count,
@@ -960,9 +1038,9 @@ def verify_claim(claim: str) -> dict:
         # Step 4: Quarantined [LLM-ONLY] fallback (trust=20, verified_backed=False)
         return fallback_llm_only(claim, thought)
 
-    # Step 3: Multi-source evaluation + Trust-Weighted Consensus
+    # Step 3: Multi-source evaluation + Grounded Consensus / Honest LLM Synthesis
     per_source, meta = evaluate_multi_source(claim, thought, evidence)
-    return compute_consensus(claim, thought, per_source, meta, multi_hop=(len(sub_queries) > 1))
+    return compute_consensus(claim, thought, per_source, evidence, meta, multi_hop=(len(sub_queries) > 1))
 
 
 def to_lisp_str(s: str) -> str:

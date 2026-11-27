@@ -538,8 +538,13 @@ bounds."
       (when consensus
         (format stream "  Consensus: ~A (confidence=~D%, ~D/~D agreeing | ~D verified, ~D unverified)~%"
                 consensus conf acount tcount vcount ucount))
-      (format stream "  Primary:   ~A (trust=~D~:[ [UNVERIFIED]~;~])~%"
-              domain score (or vbacked (>= score 50)))
+      (format stream "  Primary:   ~A (trust=~D~A)~%"
+              domain score
+              (cond
+                ((eq consensus :llm_synthesis) " [SYNTHESIS]")
+                ((eq consensus :llm_only) " [LLM-ONLY / UNVERIFIED]")
+                ((or vbacked (>= score 50)) "")
+                (t " [UNVERIFIED]")))
       (when (plusp (length url))
         (format stream "  URL:       ~A~%" url))
       (when (plusp (length quote))
@@ -547,7 +552,9 @@ bounds."
       (when (plusp (length summary))
         (format stream "  Summary:   ~A~%" summary))
       (when sources
-        (format stream "  Sources checked (~D):~%" (length sources))
+        (format stream "  ~A (~D):~%"
+                (if (eq consensus :llm_synthesis) "Sources consulted" "Sources checked")
+                (length sources))
         (dolist (s sources)
           (format stream "    - [~A] ~A (trust=~D) -> ~A~%"
                   (if (getf s :verified) "VERIFIED" "UNVERIFIED")
