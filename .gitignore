@@ -19,3 +19,6 @@ __pycache__/
 *.pyc
 *.tmp.lisp
 demo-*.lisp
+
+# Local SearXNG secret config
+searxng/settings.yml

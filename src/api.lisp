@@ -516,6 +516,7 @@ bounds."
          (consensus (getf plist :consensus))
          (conf      (getf plist :confidence 0))
          (vbacked   (getf plist :verified-backed))
+         (thought   (getf plist :thought))
          (vfrom     (getf plist :valid-from))
          (vto       (getf plist :valid-to))
          (domain    (getf plist :source-domain))
@@ -530,6 +531,8 @@ bounds."
          (sources   (getf plist :sources)))
     (when stream
       (format stream "~&=== Stateless Multi-Source Verification: ~S ===~%" claim-str)
+      (when (plusp (length (or thought "")))
+        (format stream "  Reasoning: ~A~%" thought))
       (format stream "  Verdict:   ~A~@[ [valid ~A..~A)~]~%"
               verdict (or vfrom (when vto "...")) (or vto (when vfrom "present")))
       (when consensus

@@ -23,6 +23,13 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LLM_PORT = int(os.environ.get("SOT_LLM_PORT", "8089"))
 LLM_BASE = f"http://127.0.0.1:{LLM_PORT}"
 
+PREDICATE_MAP = {
+    "AWARD-RECEIVED": "P166",
+    "DIRECTOR": "P57",
+    "EDUCATED-AT": "P69",
+    "GENRE": "P136",
+}
+
 TRANSLATE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -33,7 +40,7 @@ TRANSLATE_SCHEMA = {
                 "is-a", "subclass-of", "located-in", "country", "capital",
                 "continent", "orbits", "citizen-of", "occupation", "birthplace",
                 "author", "part-of", "has-part", "atomic-number", "element-symbol",
-                "P166", "P57", "P69", "P136", "UNKNOWN",
+                "award-received", "director", "educated-at", "genre", "UNKNOWN",
             ],
         },
         "object": {"type": "string", "maxLength": 64},
@@ -74,7 +81,7 @@ def translate(question: str) -> dict:
         "- Use '?x' for the unknown slot being asked about.\n"
         "- ALWAYS expand surnames, chemical symbols, acronyms, and abbreviations to their full canonical Wikipedia name.\n"
         "- For yes/no questions, fill both subject and object with concrete entity names (hyphenated, no articles like 'the').\n"
-        "- Choose the best predicate from the allowed enum (P166=award received, P57=director, P69=educated at, P136=genre).\n"
+        "- Choose the best predicate from the allowed enum.\n"
         "- STRICT RULE: Use predicate='UNKNOWN' if the question asks for a definition, explanation, opinion, comparison, "
         "or relationship NOT explicitly in the allowed predicate list. NEVER force an unrelated predicate like 'part-of' or 'has-part'.\n"
         "Examples:\n"
@@ -122,7 +129,8 @@ def main():
     q = " ".join(sys.argv[1:]).strip()
     res = translate(q)
     s = clean_term(res["subject"])
-    p = res["predicate"].upper()
+    raw_p = res["predicate"].upper()
+    p = PREDICATE_MAP.get(raw_p, raw_p)
     o = clean_term(res["object"])
     at = "NIL" if res.get("at") is None else str(int(res["at"]))
     print(f"(:SUBJECT {to_lisp_str(s)} :PREDICATE {to_lisp_str(p)} :OBJECT {to_lisp_str(o)} :AT {at})")
