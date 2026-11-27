@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KB_PATH="${1:-$DIR/data/wikidata-full.lmdb/}"
+LLM_PORT="${SOT_LLM_PORT:-8089}"
+
+# Auto-warm the local stateless LLM runner in the background if installed and not yet running
+if [ -x "$DIR/runner/bin/llama-server" ] && ! curl -sf "http://127.0.0.1:$LLM_PORT/health" >/dev/null 2>&1; then
+  nohup bash "$DIR/runner/start-runner.sh" >"$DIR/runner/llama-server.log" 2>&1 &
+fi
+
+exec sbcl --noinform \
+  --eval '(require :asdf)' \
+  --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
+  --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
+  --eval "(sot:shell :kb-path \"$KB_PATH\")" \
+  --eval '(sb-ext:exit)'

@@ -1,0 +1,21 @@
+# Databases, dumps & runtime logs (multi-GB local data)
+data/
+*.lmdb/
+*.mdb
+*.tsv
+*.hex
+*.bz2
+*.log
+
+# Local LLM runner binaries & multi-GB GGUF weights
+runner/bin/
+runner/models/
+*.gguf
+*.tar.gz
+
+# Compiled Lisp & Python caches
+*.fasl
+__pycache__/
+*.pyc
+*.tmp.lisp
+demo-*.lisp

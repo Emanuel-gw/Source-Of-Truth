@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""
+scripts/sot-web-server.py
+
+Zero-dependency Read-Only HTTP API + Web Chat UI server for Source of Truth.
+
+Security invariants:
+  - Raw Lisp evaluation (anything starting with '(') is STRICTLY DISABLED.
+  - Only read-only research modes are allowed over HTTP:
+      smart (q), ask, online/verify, find, inspect, explain, status, conflicts.
+  - Write verbs (tell, forget, assign, rule, resolve, save, load) are blocked.
+
+Usage:
+  python3 scripts/sot-web-server.py
+  python3 scripts/sot-web-server.py --host 0.0.0.0 --port 8090 --db data/wikidata-full.lmdb/
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEB_INDEX = os.path.join(ROOT_DIR, "web", "index.html")
+DEFAULT_DB = os.environ.get("SOT_DB_PATH", os.path.join(ROOT_DIR, "data", "wikidata-full.lmdb/"))
+LLM_PORT = int(os.environ.get("SOT_LLM_PORT", "8089"))
+
+# Strict allowlist mapping HTTP API modes -> safe read-only sot shell verbs
+ALLOWED_MODES = {
+    "smart":   "q",
+    "ask":     "ask",
+    "online":  "online",
+    "verify":  "online",
+    "find":    "find",
+    "inspect": "inspect",
+    "explain": "explain",
+}
+
+
+class SotWorker:
+    """Thread-safe persistent SBCL worker keeping LMDB memory-mapped (<1 ms)."""
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self.lock = threading.Lock()
+        self.proc = subprocess.Popen(
+            [
+                "sbcl", "--noinform", "--disable-debugger",
+                "--eval", "(require :asdf)",
+                "--eval", f'(asdf:load-asd (truename "{ROOT_DIR}/source-of-truth.asd"))',
+                "--eval", "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))",
+                "--eval", f'(sot:worker-loop :kb-path "{db_path}")',
+                "--eval", "(sb-ext:exit)",
+            ],
+            cwd=ROOT_DIR,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            text=True,
+            bufsize=1,
+        )
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("SBCL worker exited prematurely during startup.")
+            if line.strip() == "<<<SOT_READY>>>":
+                break
+
+    def run(self, cmd: str) -> str:
+        clean = cmd.replace("\n", " ").replace("\r", " ").strip()
+        with self.lock:
+            self.proc.stdin.write(clean + "\n")
+            self.proc.stdin.flush()
+            lines = []
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    break
+                if line.strip() == "<<<SOT_END>>>":
+                    break
+                lines.append(line)
+            return "".join(lines).strip()
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                with self.lock:
+                    self.proc.stdin.write("quit\n")
+                    self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.terminate()
+
+
+def llm_online() -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{LLM_PORT}/health", timeout=1.5) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def auto_warm_llm():
+    runner_bin = os.path.join(ROOT_DIR, "runner", "bin", "llama-server")
+    start_sh = os.path.join(ROOT_DIR, "runner", "start-runner.sh")
+    if os.path.exists(runner_bin) and os.path.exists(start_sh) and not llm_online():
+        log_f = open(os.path.join(ROOT_DIR, "runner", "llama-server.log"), "ab")
+        subprocess.Popen(["bash", start_sh], stdout=log_f, stderr=log_f, start_new_session=True)
+
+
+def make_handler(worker: SotWorker):
+    class SotHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            sys.stderr.write(f"[HTTP] {self.address_string()} - {fmt % args}\n")
+
+        def send_cors_headers(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def send_json(self, status: int, obj: dict):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_cors_headers()
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                with open(WEB_INDEX, "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/status":
+                status_text = worker.run("status")
+                self.send_json(200, {
+                    "ok": True,
+                    "llm_online": llm_online(),
+                    "status": status_text,
+                })
+            elif self.path == "/api/conflicts":
+                out = worker.run("conflicts")
+                self.send_json(200, {"ok": True, "output": out})
+            else:
+                self.send_json(404, {"ok": False, "error": "Not found"})
+
+        def do_POST(self):
+            if self.path != "/api/query":
+                self.send_json(404, {"ok": False, "error": "Not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(min(length, 65536)).decode("utf-8")
+                data = json.loads(raw)
+            except Exception:
+                self.send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+
+            mode = str(data.get("mode", "smart")).strip().lower()
+            text = str(data.get("input", "")).strip()
+
+            if not text:
+                self.send_json(400, {"ok": False, "error": "Empty input"})
+                return
+            # Strict security: disable raw Lisp eval and non-allowlisted verbs!
+            if text.startswith("(") or mode not in ALLOWED_MODES:
+                self.send_json(403, {
+                    "ok": False,
+                    "error": f"Forbidden mode or raw Lisp eval disabled (allowed modes: {sorted(ALLOWED_MODES.keys())}).",
+                })
+                return
+            # Strip any trailing 'apply' on online/verify so HTTP stays strictly read-only
+            if mode in ("online", "verify") and text.lower().endswith(" apply"):
+                self.send_json(403, {
+                    "ok": False,
+                    "error": "Write mode ('apply') is disabled on this read-only HTTP server.",
+                })
+                return
+
+            verb = ALLOWED_MODES[mode]
+            t0 = time.perf_counter()
+            output = worker.run(f"{verb} {text}")
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+            self.send_json(200, {
+                "ok": True,
+                "mode": mode,
+                "input": text,
+                "output": output,
+                "elapsed_ms": elapsed_ms,
+            })
+
+    return SotHandler
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Source of Truth Read-Only HTTP API & Web Chat UI")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (use 0.0.0.0 for LAN access)")
+    parser.add_argument("--port", type=int, default=8090, help="HTTP port (default: 8090)")
+    parser.add_argument("--db", default=DEFAULT_DB, help="Path to LMDB database directory")
+    args = parser.parse_args()
+
+    auto_warm_llm()
+    print(f"Loading Source of Truth LMDB: {args.db} ...", flush=True)
+    worker = SotWorker(args.db)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(worker))
+    print(f"Source of Truth Web UI & API ready at http://{args.host}:{args.port}/", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down cleanly...")
+    finally:
+        server.server_close()
+        worker.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,717 @@
+;;;; ==========================================================================
+;;;; src/api.lisp
+;;;;
+;;;; The human & LLM-friendly verb interface (Phase 2 + Phase 3):
+;;;;   Storage:     OPEN-KB, CLOSE-KB, WITH-BATCH
+;;;;   Knowledge:   TELL, ASSIGN, FORGET
+;;;;   Query:       ASK, EXPLAIN, INSPECT, FIND-ENTITY
+;;;;   Reasoning:   REGISTER, EXCEPT, FORBID, LEARN
+;;;;   Operations:  CONFLICTS, RESOLVE, SAVE, LOAD-KB,
+;;;;                ENABLE-AUTO-SAVE, DISABLE-AUTO-SAVE, RESET-KB
+;;;; ==========================================================================
+
+(in-package #:source-of-truth)
+
+;;; --------------------------------------------------------------------------
+;;; Internal Helper: Synchronize After Mutation
+;;; --------------------------------------------------------------------------
+
+(defun sync-kb (&key (delta nil) (full-scan nil) (only-rules nil)
+                     (warn t) (trace nil))
+  "Re-run Semi-Naive inference, check contradictions, and persist metadata.
+Returns (values newly-derived newly-flagged-conflicts)."
+  (multiple-value-bind (derived _iters)
+      (run-inference :delta delta :full-scan full-scan
+                     :only-rules only-rules :trace trace)
+    (declare (ignore _iters))
+    (let ((new-conflicts (check-contradictions :warn warn)))
+      (maybe-auto-save)
+      (values derived new-conflicts))))
+
+(defun auto-name (prefix)
+  "Generate a clean unique symbol in SOURCE-OF-TRUTH starting with PREFIX."
+  (intern (symbol-name (gensym prefix)) *sot-package*))
+
+;;; --------------------------------------------------------------------------
+;;; Storage & Batch Verbs: OPEN-KB, CLOSE-KB, WITH-BATCH
+;;; --------------------------------------------------------------------------
+
+(defun open-kb (dir &key (map-size (* 256 1024 1024 1024)) (nosync nil))
+  "Open (or create) an LMDB-backed Source of Truth at directory DIR.
+All existing beliefs, indexes, and rules are restored instantaneously from
+disk with zero flat-file parsing overhead."
+  (when (lmdb-store-p *store*)
+    (close-lmdb-store *store*))
+  (setf *store* (open-lmdb-store dir :map-size map-size :nosync nosync)
+        *conflicts* '()
+        *next-conflict-id* 1)
+  (clrhash *rules*)
+  (clrhash *relations*)
+  (clrhash *constraints*)
+  (clrhash *suppressed*)
+  (load-meta-from-lmdb *store*)
+  (check-contradictions :warn nil)
+  *store*)
+
+(defun close-kb ()
+  "Close the active LMDB-backed store and switch back to an in-memory store."
+  (when (lmdb-store-p *store*)
+    (sync-meta-to-lmdb *store*)
+    (close-lmdb-store *store*))
+  (setf *store* (make-memory-store))
+  (clear-all-state)
+  t)
+
+(defmacro with-batch (&body body)
+  "Execute multiple TELL/REGISTER calls inside ONE atomic LMDB transaction,
+running a single semi-naive inference + contradiction pass at the end.
+Makes bulk ingestion (e.g., thousands of Wikidata facts) orders of magnitude
+faster."
+  `(let ((*in-batch-p* t)
+         (*batch-delta* '()))
+     (with-store-txn ((ensure-store) :read-only nil)
+       (progn ,@body)
+       (when *batch-delta*
+         (run-inference :delta (remove-duplicates (nreverse *batch-delta*) :test #'equal)))
+       (check-contradictions :warn t)
+       (sync-meta-to-lmdb))
+     (when *auto-save-path*
+       (save-kb-to-file *auto-save-path*))
+     t))
+
+;;; --------------------------------------------------------------------------
+;;; A. Knowledge & State Verbs: TELL, ASSIGN, FORGET, TRUST
+;;; --------------------------------------------------------------------------
+
+(defun disambiguate-tell-term (term)
+  "Smart TELL disambiguation for one entity slot:
+  - If TERM exists directly as an entity, keep TERM.
+  - Else if TERM matches exactly 1 canonical entity via (?id LABEL TERM),
+    automatically resolve to that canonical ID (e.g. PARIS -> PARIS/Q90).
+  - Else if TERM matches 2+ canonical entities, signal a clear disambiguation
+    error listing the candidates so the caller picks the right one.
+  - Else (brand-new entity), keep TERM as-is."
+  (if (or (numberp term) (keywordp term))
+      term
+      (let* ((label-pred (normalize-atom "LABEL"))
+             (direct-p (store-query-triples term :any :any))
+             (by-label (unless direct-p
+                         (remove-duplicates
+                          (mapcar #'first (store-query-triples :any label-pred term))
+                          :test #'equal))))
+        (cond
+          (direct-p term)
+          ((= (length by-label) 1) (first by-label))
+          ((> (length by-label) 1)
+           (let* ((*package* *sot-package*)
+                  (shown (subseq by-label 0 (min (length by-label) 8)))
+                  (extra (- (length by-label) (length shown)))
+                  (is-a (normalize-atom "IS-A"))
+                  (formatted
+                    (mapcar (lambda (id)
+                              (let ((ts (mapcar #'third (store-query-triples id is-a :any))))
+                                (if ts
+                                    (format nil "~A [~A]" id (entity-display-name (first ts)))
+                                    (format nil "~A" id))))
+                            shown)))
+             (error "Ambiguous entity ~A — matches ~D IDs. Top candidates: ~{~A~^, ~}~@[ (+~D more)~]. Use a specific Q-ID (e.g. ~A) or pass :DISAMBIGUATE NIL."
+                    term (length by-label) formatted (when (plusp extra) extra) (first shown))))
+          (t term)))))
+
+(defun disambiguate-tell-triple (triple)
+  "Apply smart disambiguation to the subject and object of TRIPLE (except when
+the predicate is LABEL, which intentionally defines a new label)."
+  (let ((s (first triple))
+        (p (second triple))
+        (o (third triple)))
+    (if (eq p (normalize-atom "LABEL"))
+        triple
+        (list (disambiguate-tell-term s)
+              p
+              (disambiguate-tell-term o)))))
+
+(defun tell (fact &key (source :user) (from nil) (to nil)
+                       (disambiguate t)
+                       (on-conflict *conflict-policy*)
+                       (trace nil))
+  "Assert FACT (string or triple) into the Source of Truth with provenance
+and optional temporal validity [:FROM start :TO end).
+Automatically disambiguates unambiguous human labels (e.g. PARIS -> PARIS/Q90)
+and flags ambiguous ones unless :DISAMBIGUATE NIL is passed."
+  (let* ((raw-triple (parse-triple fact))
+         (triple (if (and disambiguate (not *in-batch-p*))
+                     (disambiguate-tell-triple raw-triple)
+                     raw-triple)))
+    (unless (ground-triple-p triple)
+      (error "TELL requires a concrete fact without ?variables, got: ~S" triple))
+    (remhash triple *suppressed*)
+    (multiple-value-bind (newly-believed-p _invalidated)
+        (assert-base-belief triple :kind :told :source source
+                            :valid-from from :valid-to to)
+      (declare (ignore _invalidated))
+      (if *in-batch-p*
+          (progn
+            (when (and newly-believed-p (null to))
+              (push triple *batch-delta*))
+            (values triple nil nil))
+          (multiple-value-bind (derived new-conflicts)
+              (sync-kb :delta (when (and newly-believed-p (null to)) (list triple))
+                       :warn (eq on-conflict :flag)
+                       :trace trace)
+            (if (and (eq on-conflict :reject) new-conflicts)
+                (progn
+                  (when newly-believed-p
+                    (retract-belief triple))
+                  (run-inference :only-rules (list-unless-rules) :full-scan t)
+                  (check-contradictions :warn nil)
+                  (maybe-auto-save)
+                  (let ((*package* *sot-package*))
+                    (format t "~&[REJECTED] ~S caused ~D conflict~:P.~%"
+                            triple (length new-conflicts)))
+                  (values nil nil new-conflicts))
+                (values triple derived new-conflicts)))))))
+
+(defun trust (source &optional score)
+  "Get or set the trust score (0..100) for SOURCE (e.g. :WIKIDATA, :USER, :LLM).
+Examples:
+  (trust :wikidata)       ; => 85
+  (trust :llm 25)         ; => 25"
+  (let ((src (if (keywordp source)
+                 source
+                 (intern (string-upcase (princ-to-string source)) :keyword))))
+    (if (null score)
+        (source-trust-score src)
+        (progn
+          (set-source-trust src score)
+          (maybe-auto-save)
+          score))))
+
+(defun assign (&rest args)
+  "Set or overwrite a single-valued property on an entity (cascading old
+derivations cleanly via Truth Maintenance)."
+  (let (triple source)
+    (cond
+      ((stringp (first args))
+       (setf triple (parse-triple (first args))
+             source (getf (rest args) :source :user)))
+      ((>= (length args) 3)
+       (let* ((entity (normalize-atom (first args)))
+              (raw-prop (second args))
+              (prop (if (keywordp raw-prop)
+                        (intern (symbol-name raw-prop) *sot-package*)
+                        (normalize-atom raw-prop)))
+              (val (normalize-atom (third args))))
+         (setf triple (list entity prop val)
+               source (getf (nthcdr 3 args) :source :user))))
+      (t
+       (error "ASSIGN expects (assign \"entity prop val\" ...) or (assign entity prop val ...).")))
+    (let* ((subj (first triple))
+           (pred (second triple))
+           (old-triples (remove triple (store-query-triples subj pred :any) :test #'equal))
+           (retracted '()))
+      (with-store-txn ((ensure-store) :read-only nil)
+        (dolist (old old-triples)
+          (setf retracted (append retracted (retract-belief old))))
+        (assert-base-belief triple :kind :assigned :source source))
+      (if *in-batch-p*
+          (progn
+            (push triple *batch-delta*)
+            (values triple retracted nil))
+          (multiple-value-bind (derived _conflicts)
+              (sync-kb :delta (list triple) :warn t)
+            (declare (ignore _conflicts))
+            (values triple retracted derived))))))
+
+(defun forget (fact &key (trace nil))
+  "Retract FACT and cascade-retract all derived beliefs that depended only
+on it. Re-checks :UNLESS rules in case forgetting an exception restores a default."
+  (let* ((triple (parse-triple fact))
+         (retracted (retract-belief triple)))
+    (unless *in-batch-p*
+      (let ((unless-rules (list-unless-rules)))
+        (if unless-rules
+            (sync-kb :only-rules unless-rules :full-scan t :warn nil :trace trace)
+            (progn
+              (check-contradictions :warn nil)
+              (maybe-auto-save)))))
+    retracted))
+
+;;; --------------------------------------------------------------------------
+;;; B. Query, Provenance & Disambiguation Verbs
+;;; --------------------------------------------------------------------------
+
+(defun resolve-entity-candidates (term)
+  "Resolve a human term like PARIS or MERCURY to its canonical entity ID(s).
+Checks both direct existence and (?id LABEL term) via the POS index.
+Returns a non-empty list of candidate atoms."
+  (if (or (variable-p term) (numberp term))
+      (list term)
+      (let* ((label-pred (normalize-atom "LABEL"))
+             (by-label (mapcar #'first (store-query-triples :any label-pred term)))
+             (direct-p (or (store-query-triples term :any :any)
+                           (store-query-triples :any :any term)))
+             (cands (remove-duplicates
+                     (if direct-p (cons term by-label) by-label)
+                     :test #'equal)))
+        (if cands cands (list term)))))
+
+(defun expand-pattern-by-labels (pattern)
+  "Expand a pattern's subject and object slots using label resolution.
+Predicate slot is kept canonical. Returns a list of candidate patterns."
+  (let* ((s-cands (resolve-entity-candidates (first pattern)))
+         (p (second pattern))
+         (o-cands (resolve-entity-candidates (third pattern)))
+         (out '()))
+    (dolist (s s-cands)
+      (dolist (o o-cands)
+        (push (list s p o) out)))
+    (nreverse out)))
+
+(defun ask-patterns-smart (patterns &optional (bindings-list (list '()))
+                                              (store (ensure-store)))
+  "Evaluate ASK patterns with automatic human label resolution, context-aware
+disambiguation, SPO/POS/OSP indexing, and lazy backward chaining."
+  (if (or (null patterns) (null bindings-list))
+      bindings-list
+      (let ((cand-pats (expand-pattern-by-labels (first patterns)))
+            (next-bindings '()))
+        (dolist (bindings bindings-list)
+          (dolist (pat cand-pats)
+            (dolist (fact (backward-match-pattern pat bindings store))
+              (multiple-value-bind (new-bindings matched-p)
+                  (match-triple pat fact bindings)
+                (when matched-p
+                  (pushnew new-bindings next-bindings :test #'equal))))))
+        (ask-patterns-smart (rest patterns) (nreverse next-bindings) store))))
+
+(defun ask (query-input &key (at nil))
+  "Query the Source of Truth using plain names, canonical IDs, or Lisp forms.
+Pass :AT <year/timestamp> to query historical temporal facts.
+Automatically resolves human labels and disambiguates by context."
+  (let* ((*query-time* at)
+         (patterns (parse-pattern-list query-input))
+         (vars (collect-variables patterns)))
+    (cond
+      ((null vars)
+       (not (null (ask-patterns-smart patterns))))
+      ((= (length vars) 1)
+       (let* ((v (first vars))
+              (matches (ask-patterns-smart patterns)))
+         (sort (remove-duplicates
+                (mapcar (lambda (b) (cdr (assoc v b))) matches)
+                :test #'equal)
+               #'string< :key #'prin1-to-string)))
+      (t
+       (ask-patterns-smart patterns)))))
+
+(defun explain (fact &key (at nil) (stream t))
+  "Print the full provenance and derivation proof tree for FACT (showing
+trust scores and temporal validity). Pass :AT <year/timestamp> for historical proofs."
+  (let* ((*query-time* at)
+         (triple (parse-triple fact))
+         (cands (expand-pattern-by-labels triple))
+         (explained nil))
+    (dolist (cand cands)
+      (cond
+        ((belief-exists-p cand)
+         (format-explanation cand :stream stream)
+         (setf explained (or explained (get-belief cand))))
+        ((format-lazy-explanation cand :stream stream)
+         (setf explained t))))
+    (unless explained
+      (format-explanation triple :stream stream))
+    explained))
+
+(defun find-entity (label-or-name &key (stream nil))
+  "Phase 2 Entity Disambiguation: find all canonical entities matching
+LABEL-OR-NAME (via (?id label <name>) or direct entity existence).
+Returns a list of (entity-id :types (...) :description ...)."
+  (let* ((*package* *sot-package*)
+         (norm (normalize-atom label-or-name))
+         (label-pred (normalize-atom "LABEL"))
+         (is-a-pred (normalize-atom "IS-A"))
+         (desc-pred (normalize-atom "DESCRIPTION"))
+         (by-label (mapcar #'first (store-query-triples :any label-pred norm)))
+         (direct (when (store-query-triples norm :any :any) (list norm)))
+         (ids (sort (remove-duplicates (append by-label direct) :test #'equal)
+                    #'string< :key #'prin1-to-string))
+         (entries
+           (mapcar (lambda (id)
+                     (let ((types (mapcar #'third (store-query-triples id is-a-pred :any)))
+                           (descs (mapcar #'third (store-query-triples id desc-pred :any))))
+                       (list id :types types :description (first descs))))
+                   ids)))
+    (when stream
+      (if (null entries)
+          (format stream "~&No entities found matching ~S.~%" label-or-name)
+          (progn
+            (hydrate-wikidata-labels
+             (loop for e in entries
+                   append (cons (first e) (getf (rest e) :types))))
+            (dolist (e entries)
+              (let ((types (getf (rest e) :types)))
+                (format stream "~&  ~A~@[  types=(~{~A~^, ~})~]~@[  desc=~S~]~%"
+                        (entity-display-name (first e))
+                        (when types (mapcar #'entity-display-name types))
+                        (getf (rest e) :description)))))))
+    entries))
+
+(defun inspect-single-entity (norm stream)
+  "Print summary for one canonical entity NORM."
+  (let* ((as-subject (sort (copy-list (store-query-triples norm :any :any))
+                           #'string< :key #'prin1-to-string))
+         (as-object  (sort (copy-list (store-query-triples :any :any norm))
+                           #'string< :key #'prin1-to-string))
+         (related-conflicts
+           (remove-if-not
+            (lambda (c)
+              (some (lambda (f) (or (equal (first f) norm) (equal (third f) norm)))
+                    (conflict-facts c)))
+            *conflicts*)))
+    (format stream "~&Entity ~A~%" norm)
+    (format stream "  Facts (~D):~%" (length as-subject))
+    (dolist (f as-subject)
+      (format stream "    ~S~%" f))
+    (when as-object
+      (format stream "  Referenced by (~D):~%" (length as-object))
+      (dolist (f as-object)
+        (format stream "    ~S~%" f)))
+    (when related-conflicts
+      (format stream "  Open conflicts (~D):~%" (length related-conflicts))
+      (dolist (c related-conflicts)
+        (format stream "    #~D ~S~%" (conflict-id c) (conflict-facts c))))
+    as-subject))
+
+(defun smart-ask (english-question &key (stream t))
+  "Natural-language smart query:
+  1. Uses the stateless local 3B model to translate ENGLISH-QUESTION into a
+     canonical 3-word triple (S P O) + optional :AT year.
+  2. Checks the local 943M-fact LMDB Source of Truth FIRST (< 1 ms, offline).
+  3. If found locally, returns the verified local answer immediately.
+  4. If not found locally (or unmappable to a known predicate), automatically
+     falls back to stateless online verification against trusted_sources.txt!"
+  (let* ((output (uiop:run-program
+                  (list "python3" "scripts/translate-query.py" english-question)
+                  :output :string
+                  :ignore-error-status nil))
+         (plist (with-standard-io-syntax
+                  (let ((*read-eval* nil)
+                        (*package* *sot-package*))
+                    (read-from-string output))))
+         (s (getf plist :subject))
+         (p (getf plist :predicate))
+         (o (getf plist :object))
+         (at (getf plist :at)))
+    (if (string-equal p "UNKNOWN")
+        (progn
+          (when stream
+            (format stream "~&[Smart] Question outside local predicates -> checking trusted online sources...~%"))
+          (verify english-question :apply nil :stream stream))
+        (let* ((triple-str (format nil "~A ~A ~A" s p o))
+               (local-res (ask triple-str :at at)))
+          (when stream
+            (format stream "~&[Smart] Translated -> (~A ~A ~A)~@[ :at ~D~]~%" s p o at))
+          (if local-res
+              (progn
+                (when stream
+                  (format stream "~&[Local Source of Truth] Verified locally:~%")
+                  (cond
+                    ((eq local-res t)
+                     (format stream "  TRUE~%"))
+                    ((listp local-res)
+                     (hydrate-wikidata-labels local-res)
+                     (dolist (item (subseq local-res 0 (min (length local-res) 15)))
+                       (format stream "  - ~A~%" (entity-display-name item)))
+                     (when (> (length local-res) 15)
+                       (format stream "  ... (+~D more)~%" (- (length local-res) 15))))))
+                (values local-res :local))
+              (progn
+                (when stream
+                  (format stream "~&[Smart] Not found in local DB -> verifying online via trusted_sources.txt...~%"))
+                (values (verify english-question :apply nil :stream stream) :online)))))))
+
+(defun verify (claim &key (apply nil) (stream t))
+  "Invoke the stateless, zero-memory Local Research Agent (scripts/verify-claim.py)
+to verify CLAIM strictly against domains listed in trusted_sources.txt.
+Returns the verdict plist. When :APPLY T and CLAIM is a 3-word triple, updates
+the Source of Truth automatically using the trusted domain's score and temporal
+bounds."
+  (let* ((claim-str (if (stringp claim)
+                        claim
+                        (format nil "~{~A~^ ~}" claim)))
+         ;; Expand bare Q<N> IDs to their human labels for Wikipedia/news search,
+         ;; while keeping CLAIM-STR intact for exact LMDB application!
+         (search-str
+           (format nil "~{~A~^ ~}"
+                   (mapcar (lambda (tok)
+                             (let ((sym (normalize-atom tok)))
+                               (if (wikidata-id-symbol-p sym)
+                                   (let ((lbls (store-query-labels sym :any)))
+                                     (if lbls (symbol-name (third (first lbls))) tok))
+                                   tok)))
+                           (tokenize-string claim-str))))
+         (output (uiop:run-program
+                  (list "python3" "scripts/verify-claim.py" "--sexp" search-str)
+                  :output :string
+                  :ignore-error-status nil))
+         (plist (with-standard-io-syntax
+                  (let ((*read-eval* nil)
+                        (*package* *sot-package*))
+                    (read-from-string output))))
+         (verdict (getf plist :verdict))
+         (vfrom   (getf plist :valid-from))
+         (vto     (getf plist :valid-to))
+         (domain  (getf plist :source-domain))
+         (url     (getf plist :source-url))
+         (score   (getf plist :trust-score 0))
+         (quote   (getf plist :evidence-quote))
+         (summary (getf plist :summary)))
+    (when stream
+      (format stream "~&=== Stateless Verification: ~S ===~%" claim-str)
+      (format stream "  Verdict:  ~A~@[ [valid ~A..~A)~]~%"
+              verdict (or vfrom (when vto "...")) (or vto (when vfrom "present")))
+      (format stream "  Source:   ~A (trust=~D)~%" domain score)
+      (when (plusp (length url))
+        (format stream "  URL:      ~A~%" url))
+      (when (plusp (length quote))
+        (format stream "  Quote:    ~S~%" quote))
+      (when (plusp (length summary))
+        (format stream "  Summary:  ~A~%" summary)))
+    (when apply
+      (let* ((tokens (tokenize-string claim-str)))
+        (when (= (length tokens) 3)
+          (let ((src-kw (intern (string-upcase domain) :keyword)))
+            (when (plusp score)
+              (trust src-kw score))
+            (case verdict
+              (:true
+               (tell claim-str :source src-kw :from vfrom :to vto)
+               (when stream (format stream "  [Applied] Asserted with source ~S.~%" src-kw)))
+              (:changed
+               (let ((tr (disambiguate-tell-triple (parse-triple claim-str))))
+                 (retract-belief tr :only-active t)
+                 (tell tr :source src-kw :from vfrom :to vto :disambiguate nil)
+                 (when stream
+                   (format stream "  [Applied] Closed present belief and recorded historical [~A..~A).~%"
+                           vfrom vto))))
+              (:false
+               (let ((tr (disambiguate-tell-triple (parse-triple claim-str))))
+                 (retract-belief tr :only-active t)
+                 (when stream (format stream "  [Applied] Retracted refuted active belief.~%")))))))))
+    plist))
+
+(defun status (&key (stream t))
+  "Print a full overview of the Knowledge Base: backend, rules, relations,
+FORBID constraints, trust scores, and open conflicts."
+  (let ((*package* *sot-package*))
+    (format stream "~%=== Source of Truth Status ===~%")
+    (if (lmdb-store-p (ensure-store))
+        (format stream "Backend:     LMDB 64-bit BIGINT (~A)~%"
+                (lmdb-store-path *store*))
+        (format stream "Backend:     In-Memory Indexed Store~%"))
+    (format stream "Beliefs:     ~:D~%" (store-belief-count))
+    (format stream "Labels:      ~:D~%" (store-label-count))
+    (format stream "Conflicts:   ~D (policy: ~S)~%" (length *conflicts*) *conflict-policy*)
+    (let ((rules (list-rules)))
+      (format stream "~%Rules (~D):~%" (length rules))
+      (if (null rules)
+          (format stream "  (none)~%")
+          (dolist (r rules)
+            (format stream "  - ~A: IF ~S THEN ~S~@[ UNLESS ~S~]~%"
+                    (rule-name r) (rule-when-patterns r)
+                    (rule-then-patterns r) (rule-unless-patterns r)))))
+    (let ((rels (list-relations)))
+      (format stream "~%Relations (~D):~%" (length rels))
+      (if (null rels)
+          (format stream "  (none)~%")
+          (dolist (r rels)
+            (format stream "  - ~A~:[~; :unique~]~:[~; :transitive~]~:[~; :lazy~]~%"
+                    (relation-spec-name r)
+                    (relation-spec-unique-p r)
+                    (relation-spec-transitive-p r)
+                    (relation-spec-lazy-p r)))))
+    (let ((cons (list-constraints)))
+      (format stream "~%Constraints / FORBID (~D):~%" (length cons))
+      (if (null cons)
+          (format stream "  (none)~%")
+          (dolist (c cons)
+            (format stream "  - ~A: ~S~%" (constraint-name c) (constraint-patterns c)))))
+    (format stream "~%Source Trust Scores:~%")
+    (let ((pairs '()))
+      (maphash (lambda (k v) (push (cons k v) pairs)) *source-trust*)
+      (dolist (p (sort pairs #'> :key #'cdr))
+        (format stream "  - ~S = ~D~%" (car p) (cdr p))))
+    (terpri stream))
+  t)
+
+(defun inspect (name &key (stream t))
+  "Summarize everything known about an entity (with automatic label resolution)
+or a registered rule."
+  (let* ((*package* *sot-package*)
+         (norm (normalize-atom name))
+         (rule-obj (find-rule norm)))
+    (if rule-obj
+        (progn
+          (format stream "~&Rule ~A~%" (rule-name rule-obj))
+          (when (plusp (length (rule-doc rule-obj)))
+            (format stream "  Doc:      ~A~%" (rule-doc rule-obj)))
+          (format stream "  When:     ~S~%" (rule-when-patterns rule-obj))
+          (format stream "  Then:     ~S~%" (rule-then-patterns rule-obj))
+          (when (rule-unless-patterns rule-obj)
+            (format stream "  Unless:   ~S~%" (rule-unless-patterns rule-obj)))
+          (format stream "  Compiled: ~A~%" (compiled-function-p (rule-fn rule-obj)))
+          rule-obj)
+        (let ((cands (resolve-entity-candidates norm)))
+          (mapcan (lambda (id) (inspect-single-entity id stream)) cands)))))
+
+;;; --------------------------------------------------------------------------
+;;; C. Rules, Exceptions & Constraints Verbs
+;;; --------------------------------------------------------------------------
+
+(defun register (kind &rest args)
+  "Register a :RULE or :RELATION into the Source of Truth.
+
+Examples:
+  (register :rule 'taxonomy \"if ?x is-a ?y and ?y is-a ?z then ?x is-a ?z\")
+  (register :relation 'birthplace :unique t)
+  (register :relation 'subclass-of :transitive t :lazy t)"
+  (case kind
+    (:rule
+     (let (name spec doc)
+       (cond
+         ((and (>= (length args) 2) (symbolp (first args)) (not (keywordp (first args))))
+          (setf name (first args)
+                spec (second args)
+                doc  (getf (nthcdr 2 args) :doc "")))
+         ((>= (length args) 1)
+          (setf name (auto-name "RULE-")
+                spec (first args)
+                doc  (getf (rest args) :doc "")))
+         (t
+          (error "REGISTER :RULE expects a rule specification.")))
+       (multiple-value-bind (when-p then-p unless-p)
+           (parse-rule-spec spec)
+         (let ((r (install-rule name when-p then-p
+                                :unless-patterns unless-p
+                                :doc doc)))
+           (unless *in-batch-p*
+             ;; New rule runs once against the full indexed KB, then delta mode.
+             (sync-kb :only-rules (list r) :full-scan t :warn t))
+           r))))
+    (:relation
+     (let ((rel-name (first args))
+           (unique (getf (rest args) :unique nil))
+           (transitive (getf (rest args) :transitive nil))
+           (lazy (getf (rest args) :lazy nil)))
+       (let ((spec (register-relation-spec rel-name
+                                           :unique unique
+                                           :transitive transitive
+                                           :lazy lazy)))
+         (unless *in-batch-p*
+           (if (and transitive (not lazy))
+               (let ((r (find-rule (intern (format nil "TRANSITIVE-~A"
+                                                   (symbol-name (relation-spec-name spec)))
+                                           *sot-package*))))
+                 (sync-kb :only-rules (when r (list r)) :full-scan t :warn t))
+               (progn
+                 (check-contradictions :warn t)
+                 (maybe-auto-save))))
+         spec)))
+    (otherwise
+     (error "Unknown REGISTER kind ~S (expected :RULE or :RELATION)." kind))))
+
+(defun except (exception-spec &key from)
+  "Add an exception condition to an existing default rule FROM."
+  (unless from
+    (error "EXCEPT requires :FROM <rule-name>."))
+  (let* ((patterns (parse-exception-spec exception-spec))
+         (rule-obj (add-exception-to-rule from patterns)))
+    (unless *in-batch-p*
+      (sync-kb :only-rules (list rule-obj) :full-scan t :warn t))
+    rule-obj))
+
+(defun forbid (spec &key name)
+  "Register a contradiction constraint: facts matching SPEC cannot coexist."
+  (let* ((patterns (parse-pattern-list spec))
+         (cname (or name (auto-name "FORBID-")))
+         (c (register-constraint-spec cname patterns)))
+    (unless *in-batch-p*
+      (check-contradictions :warn t)
+      (maybe-auto-save))
+    c))
+
+(defun learn (kind target &key (trace t))
+  "Induce, compile, and register a new rule from existing examples."
+  (case kind
+    (:concept
+     (let ((rule-obj (induce-concept-rule target :trace trace)))
+       (unless *in-batch-p*
+         (sync-kb :only-rules (list rule-obj) :full-scan t :warn t :trace trace))
+       rule-obj))
+    (otherwise
+     (error "Unknown LEARN kind ~S (expected :CONCEPT)." kind))))
+
+;;; --------------------------------------------------------------------------
+;;; D. Conflicts & Persistence Verbs
+;;; --------------------------------------------------------------------------
+
+(defun conflicts (&key (stream t))
+  "Print and return all currently open flagged conflicts with auto-hydrated
+human-readable labels and trust scores."
+  (let ((*package* *sot-package*))
+    (if (null *conflicts*)
+        (format stream "~&No open conflicts.~%")
+        (progn
+          (hydrate-wikidata-labels
+           (loop for c in *conflicts*
+                 append (collect-triple-atoms (conflict-facts c))))
+          (dolist (c *conflicts*)
+            (format stream "~&#~D [~A ~A]: ~{~A~^  <-->  ~}~%"
+                    (conflict-id c)
+                    (conflict-kind c)
+                    (conflict-constraint-name c)
+                    (mapcar (lambda (f)
+                              (format nil "~A [trust=~D]"
+                                      (format-triple-human f)
+                                      (belief-trust f)))
+                            (conflict-facts c)))))))
+  *conflicts*)
+
+(defun resolve (conflict-id &key keep by)
+  "Resolve conflict CONFLICT-ID either by explicitly choosing :KEEP <fact>,
+or automatically by highest source trust via :BY :TRUST."
+  (cond
+    ((eq by :trust)
+     (multiple-value-bind (retracted winner)
+         (resolve-conflict-by-trust conflict-id)
+       (maybe-auto-save)
+       (values retracted winner)))
+    (keep
+     (let* ((keep-triple (parse-triple keep))
+            (retracted (resolve-conflict-by-id conflict-id keep-triple)))
+       (maybe-auto-save)
+       retracted))
+    (t
+     (error "RESOLVE requires either :KEEP <fact> or :BY :TRUST."))))
+
+(defun save (filepath)
+  "Save the complete knowledge base snapshot to FILEPATH."
+  (save-kb-to-file filepath))
+
+(defun load-kb (filepath)
+  "Load a knowledge base snapshot from FILEPATH, recompiling all rules."
+  (load-kb-from-file filepath))
+
+(defun enable-auto-save (filepath)
+  "Enable automatic disk checkpointing to FILEPATH after every mutation."
+  (setf *auto-save-path* filepath)
+  (save-kb-to-file filepath))
+
+(defun disable-auto-save ()
+  "Disable automatic disk checkpointing."
+  (setf *auto-save-path* nil)
+  t)
+
+(defun reset-kb ()
+  "Clear all facts, rules, relations, constraints, and conflicts."
+  (clear-all-state))

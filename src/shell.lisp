@@ -1,0 +1,360 @@
+;;;; ==========================================================================
+;;;; src/shell.lisp
+;;;;
+;;;; A friendly, paren-free interactive terminal shell (SOT:SHELL) on top of
+;;;; the Source of Truth verb API.
+;;;;
+;;;; Examples at the sot> prompt:
+;;;;   sot> ask paris located-in earth
+;;;;   sot> explain paris located-in earth
+;;;;   sot> tell eiffel-tower located-in paris
+;;;;   sot> assign robin status healthy
+;;;;   sot> forget eiffel-tower located-in paris
+;;;;   sot> inspect mercury
+;;;;   sot> find mercury
+;;;;   sot> rule if ?x is-a bird then ?x can fly unless ?x is-a penguin
+;;;;   sot> forbid (?x can ?a) and (?x cannot ?a)
+;;;;   sot> conflicts
+;;;;   sot> resolve 1 keep robin cannot fly
+;;;;   sot> help
+;;;;   sot> quit
+;;;;
+;;;; Tip: lines starting with '(' are evaluated as raw Lisp expressions!
+;;;; ==========================================================================
+
+(in-package #:source-of-truth)
+
+(defun shell-print-help ()
+  (format t "~%Available commands (no parentheses needed!):~%")
+  (format t "  q <English question>             Smart query: auto-translates -> local LMDB -> online fallback~%")
+  (format t "  online <claim> / verify <claim>  Force live stateless check via trusted_sources.txt (+ optional 'apply')~%")
+  (format t "  ask <query> [at <year>]          Direct local LMDB query (<1ms, optional historical :at)~%")
+  (format t "  explain <fact> [at <year>]       Show provenance, trust & proof tree~%")
+  (format t "  tell <S P O> [from Y] [to Y]     Assert a fact (auto-disambiguates labels!)~%")
+  (format t "  assign <S> <P> <O>               Set/overwrite a property~%")
+  (format t "  forget <S> <P> <O>               Retract a fact & cascade via Truth Maintenance~%")
+  (format t "  trust <source> [0..100]          Get or set trust score for a source~%")
+  (format t "  inspect <name>                   Inspect an entity or rule~%")
+  (format t "  status / rules / relations       Show all rules, relations, constraints & trust~%")
+  (format t "  find <label>                     Disambiguate entities by name~%")
+  (format t "  rule [name] if ... then ...      Register a compiled rule (optional: unless ...)~%")
+  (format t "  except <cond> from <rule>        Add an exception to an existing rule~%")
+  (format t "  forbid <A> and <B>               Add a contradiction constraint~%")
+  (format t "  learn <concept>                  Induce & compile a classification rule~%")
+  (format t "  conflicts                        List flagged contradictions with trust scores~%")
+  (format t "  resolve <id> keep <S P O>        Resolve conflict #id by keeping <S P O>~%")
+  (format t "  resolve <id> by trust            Auto-resolve conflict #id using source trust~%")
+  (format t "  save <file> / load <file>        Save or load a portable .lisp snapshot~%")
+  (format t "  (<lisp-form>)                    Run any raw Lisp expression directly~%")
+  (format t "  quit / exit                      Close KB cleanly and exit~%~%"))
+
+(defun parse-shell-at (str)
+  "Extract optional trailing 'at <int>' from STR. Returns (values base-str at-int)."
+  (let* ((tokens (tokenize-string str))
+         (at-pos (position "AT" tokens :test #'string-equal :from-end t)))
+    (if (and at-pos (= (+ at-pos 2) (length tokens)))
+        (let ((val (parse-integer (nth (1+ at-pos) tokens) :junk-allowed t)))
+          (if val
+              (values (format nil "~{~A~^ ~}" (subseq tokens 0 at-pos)) val)
+              (values str nil)))
+        (values str nil))))
+
+(defun parse-shell-tell-args (str)
+  "Parse '<S> <P> <O> [source <src>] [from <int>] [to <int>]'.
+Returns (values triple-str source from-int to-int)."
+  (let* ((tokens (tokenize-string str))
+         (triple-str (format nil "~{~A~^ ~}" (subseq tokens 0 (min 3 (length tokens)))))
+         (rest-toks (nthcdr 3 tokens))
+         (source :user)
+         (from nil)
+         (to nil))
+    (loop while rest-toks do
+      (let ((kw (pop rest-toks))
+            (val (pop rest-toks)))
+        (cond
+          ((string-equal kw "from")   (setf from (parse-integer val)))
+          ((string-equal kw "to")     (setf to (parse-integer val)))
+          ((string-equal kw "source") (setf source (intern (string-upcase val) :keyword)))
+          (t (error "Unknown TELL modifier ~S (expected FROM, TO, or SOURCE)." kw)))))
+    (values triple-str source from to)))
+
+(defun split-first-word (line)
+  "Return (values first-word rest-of-line) trimmed of whitespace."
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) line))
+         (space-pos (position-if (lambda (c) (member c '(#\Space #\Tab))) trimmed)))
+    (if space-pos
+        (values (subseq trimmed 0 space-pos)
+                (string-trim '(#\Space #\Tab) (subseq trimmed (1+ space-pos))))
+        (values trimmed ""))))
+
+(defun print-shell-ask-result (result)
+  "Pretty-print ASK output in the interactive shell, automatically hydrating
+and caching any missing Wikidata Q<N>/P<N> labels on demand."
+  (cond
+    ((or (eq result t) (null result))
+     (format t "~&~S~%" result))
+    ((and (listp result) (not (consp (first result))))
+     (hydrate-wikidata-labels result)
+     (dolist (item result)
+       (format t "~&  - ~A~%" (entity-display-name item))))
+    (t
+     (hydrate-wikidata-labels (loop for b in result append (mapcar #'cdr b)))
+     (dolist (bindings result)
+       (format t "~&  - ~{~A~^, ~}~%"
+               (mapcar (lambda (pair)
+                         (format nil "~A = ~A"
+                                 (car pair)
+                                 (entity-display-name (cdr pair))))
+                       bindings))))))
+
+(defun print-shell-find (label-str)
+  "Pretty-print FIND results with auto-hydrated entity and type labels."
+  (let ((entries (find-entity label-str :stream nil)))
+    (if (null entries)
+        (format t "~&No entities found matching ~S.~%" label-str)
+        (progn
+          (hydrate-wikidata-labels
+           (loop for e in entries
+                 append (cons (first e) (getf (rest e) :types))))
+          (dolist (e entries)
+            (let ((id (first e))
+                  (types (getf (rest e) :types)))
+              (format t "~&  ~A~@[  [types: ~{~A~^, ~}]~]~%"
+                      (entity-display-name id)
+                      (when types (mapcar #'entity-display-name types)))))))))
+
+(defun print-shell-inspect (name-str)
+  "Pretty-print INSPECT output with auto-hydrated Q<N> and P<N> labels."
+  (let* ((*package* *sot-package*)
+         (norm (normalize-atom name-str))
+         (rule-obj (find-rule norm)))
+    (if rule-obj
+        (inspect norm :stream t)
+        (let ((cands (resolve-entity-candidates norm)))
+          (hydrate-wikidata-labels cands)
+          (dolist (id cands)
+            (let* ((facts (sort (copy-list (store-query-triples id :any :any))
+                                #'string< :key #'prin1-to-string))
+                   (shown (subseq facts 0 (min (length facts) 50))))
+              (hydrate-wikidata-labels
+               (loop for f in shown append f))
+              (format t "~&Entity ~A (~D fact~:P~@[, showing first 50~])~%"
+                      (entity-display-name id)
+                      (length facts)
+                      (> (length facts) 50))
+              (dolist (f shown)
+                (format t "    ~A~%" (format-triple-human f)))))))))
+
+(defun handle-shell-command (line)
+  "Execute one line from the interactive shell. Returns :QUIT to exit."
+  (let ((*package* *sot-package*)
+        (trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) line)))
+    (when (zerop (length trimmed))
+      (return-from handle-shell-command nil))
+    ;; Allow raw Lisp expressions when the user starts with '('
+    (when (char= (char trimmed 0) #\()
+      (let ((result (eval (read-from-string trimmed))))
+        (format t "~&=> ~S~%" result)
+        (return-from handle-shell-command nil)))
+    (multiple-value-bind (cmd rest)
+        (split-first-word trimmed)
+      (cond
+        ((or (string-equal cmd "quit") (string-equal cmd "exit"))
+         :quit)
+        ((string-equal cmd "help")
+         (shell-print-help))
+        ((or (string-equal cmd "q") (string-equal cmd "?"))
+         (if (zerop (length rest))
+             (shell-print-help)
+             (smart-ask rest :stream t)))
+        ((string-equal cmd "ask")
+         (multiple-value-bind (q at) (parse-shell-at rest)
+           (print-shell-ask-result (ask q :at at))))
+        ((string-equal cmd "explain")
+         (multiple-value-bind (f at) (parse-shell-at rest)
+           (explain f :at at :stream t)))
+        ((or (string-equal cmd "verify") (string-equal cmd "online"))
+         (if (zerop (length rest))
+             (let ((up (zerop (nth-value 2 (uiop:run-program
+                                            (list "curl" "-sf" "http://127.0.0.1:8089/health")
+                                            :ignore-error-status t)))))
+               (format t "~&Local LLM runner (127.0.0.1:8089): ~A~%"
+                       (if up "ONLINE (ready)" "STARTING / OFFLINE"))
+               (format t "Usage: ~A <claim or question> [apply]~%" cmd))
+             (let* ((toks (tokenize-string rest))
+                    (apply-p (and toks (string-equal (car (last toks)) "APPLY")))
+                    (claim (if apply-p
+                               (format nil "~{~A~^ ~}" (butlast toks))
+                               rest)))
+               (verify claim :apply apply-p :stream t))))
+        ((string-equal cmd "tell")
+         (multiple-value-bind (triple-str src vf vt) (parse-shell-tell-args rest)
+           (multiple-value-bind (triple derived new-conflicts)
+               (tell triple-str :source src :from vf :to vt)
+             (when triple (hydrate-wikidata-labels triple))
+             (format t "~&OK: ~A~@[ (derived ~D)~]~@[ (~D conflict~:P)~]~%"
+                     (if triple (format-triple-human triple) "NIL")
+                     (when derived (length derived))
+                     (when new-conflicts (length new-conflicts))))))
+        ((string-equal cmd "trust")
+         (if (zerop (length rest))
+             (let ((pairs '()))
+               (maphash (lambda (k v) (push (cons k v) pairs)) *source-trust*)
+               (dolist (p (sort pairs #'> :key #'cdr))
+                 (format t "~&  ~S = ~D~%" (car p) (cdr p))))
+             (multiple-value-bind (src-str score-str) (split-first-word rest)
+               (if (zerop (length score-str))
+                   (format t "~&Trust(~A) = ~D~%" src-str (trust src-str))
+                   (format t "~&Trust(~A) set to ~D~%"
+                           src-str (trust src-str (parse-integer score-str)))))))
+        ((or (string-equal cmd "status") (string-equal cmd "stats"))
+         (status :stream t))
+        ((string-equal cmd "rules")
+         (let ((rs (list-rules)))
+           (if (null rs)
+               (format t "~&No rules registered.~%")
+               (dolist (r rs)
+                 (format t "~&  ~A: IF ~S THEN ~S~@[ UNLESS ~S~]~%"
+                         (rule-name r) (rule-when-patterns r)
+                         (rule-then-patterns r) (rule-unless-patterns r))))))
+        ((string-equal cmd "relations")
+         (let ((rels (list-relations)))
+           (if (null rels)
+               (format t "~&No relations registered.~%")
+               (dolist (r rels)
+                 (format t "~&  ~A~:[~; :unique~]~:[~; :transitive~]~:[~; :lazy~]~%"
+                         (relation-spec-name r)
+                         (relation-spec-unique-p r)
+                         (relation-spec-transitive-p r)
+                         (relation-spec-lazy-p r))))))
+        ((string-equal cmd "constraints")
+         (let ((cs (list-constraints)))
+           (if (null cs)
+               (format t "~&No FORBID constraints registered.~%")
+               (dolist (c cs)
+                 (format t "~&  ~A: ~S~%" (constraint-name c) (constraint-patterns c))))))
+        ((string-equal cmd "assign")
+         (multiple-value-bind (triple retracted _derived)
+             (assign rest)
+           (declare (ignore _derived))
+           (when triple (hydrate-wikidata-labels triple))
+           (format t "~&Assigned: ~A~@[ (replaced ~D old)~]~%"
+                   (format-triple-human triple)
+                   (when retracted (length retracted)))))
+        ((string-equal cmd "forget")
+         (let ((gone (forget rest)))
+           (hydrate-wikidata-labels (collect-triple-atoms gone))
+           (format t "~&Forgot ~D belief~:P~@[: ~{~A~^, ~}~]~%"
+                   (length gone)
+                   (when gone (mapcar #'format-triple-human gone)))))
+        ((string-equal cmd "inspect")
+         (print-shell-inspect rest))
+        ((or (string-equal cmd "find") (string-equal cmd "find-entity"))
+         (print-shell-find rest))
+        ((string-equal cmd "rule")
+         ;; Supports "rule if ..." (auto-named) or "rule my-name if ..."
+         (multiple-value-bind (first-tok after-first)
+             (split-first-word rest)
+           (let ((r (if (string-equal first-tok "if")
+                        (register :rule rest)
+                        (register :rule (normalize-atom first-tok) after-first))))
+             (format t "~&Registered & compiled rule ~A.~%" (rule-name r)))))
+        ((string-equal cmd "except")
+         (let* ((tokens (tokenize-string rest))
+                (from-pos (position "FROM" tokens :test #'string-equal)))
+           (unless (and from-pos (< (1+ from-pos) (length tokens)))
+             (error "Usage: except <condition> from <rule-name>"))
+           (let* ((cond-str (format nil "~{~A~^ ~}" (subseq tokens 0 from-pos)))
+                  (rule-name (normalize-atom (nth (1+ from-pos) tokens))))
+             (except cond-str :from rule-name)
+             (format t "~&Added exception to rule ~A.~%" rule-name))))
+        ((string-equal cmd "forbid")
+         (let ((c (forbid rest)))
+           (format t "~&Registered constraint ~A.~%" (constraint-name c))))
+        ((string-equal cmd "learn")
+         (learn :concept rest :trace t))
+        ((string-equal cmd "conflicts")
+         (conflicts :stream t))
+        ((string-equal cmd "resolve")
+         (multiple-value-bind (id-str after-id)
+             (split-first-word rest)
+           (let ((id (parse-integer id-str)))
+             (multiple-value-bind (kw after-kw) (split-first-word after-id)
+               (if (and (string-equal kw "by") (string-equal after-kw "trust"))
+                   (multiple-value-bind (_retracted winner) (resolve id :by :trust)
+                     (declare (ignore _retracted))
+                     (hydrate-wikidata-labels winner)
+                     (format t "~&Resolved conflict #~D by trust -> kept ~A~%"
+                             id (format-triple-human winner)))
+                   (let ((keep-str (if (string-equal kw "keep") after-kw after-id)))
+                     (resolve id :keep keep-str)
+                     (format t "~&Resolved conflict #~D.~%" id)))))))
+        ((string-equal cmd "save")
+         (save rest)
+         (format t "~&Saved snapshot to ~A.~%" rest))
+        ((string-equal cmd "load")
+         (multiple-value-bind (nb nr nc) (load-kb rest)
+           (format t "~&Loaded ~A (~D beliefs, ~D rules, ~D conflicts).~%"
+                   rest nb nr nc)))
+        (t
+         (format t "~&Unknown command ~S. Type 'help' for a list of commands.~%" cmd))))))
+
+(defun shell (&key (kb-path nil))
+  "Start the paren-free interactive Source of Truth shell.
+Optionally opens an LMDB database at KB-PATH first."
+  (when kb-path
+    (open-kb kb-path))
+  (format t "~%Source of Truth interactive shell.~%")
+  (when (lmdb-store-p *store*)
+    (format t "Database: ~A (LMDB ACID disk-backed)~%" (lmdb-store-path *store*)))
+  (format t "Type 'help' for commands, or 'quit' to exit.~%~%")
+  (unwind-protect
+       (loop
+         (format t "sot> ")
+         (finish-output)
+         (let ((line (read-line *standard-input* nil :eof)))
+           (when (eq line :eof)
+             (terpri)
+             (return))
+           (handler-case
+               (when (eq (handle-shell-command line) :quit)
+                 (return))
+             (error (e)
+               (format t "~&[Error] ~A~%" e)))))
+    (when (lmdb-store-p *store*)
+      (close-kb))
+    (format t "~&Goodbye!~%"))
+  t)
+
+(defun worker-loop (&key (kb-path nil))
+  "Machine-readable persistent REPL loop for the MCP server.
+Reads one command line at a time, executes it via HANDLE-SHELL-COMMAND,
+captures all output, and terminates each response with <<<SOT_END>>>."
+  (when kb-path
+    (open-kb kb-path))
+  (format t "<<<SOT_READY>>>~%")
+  (finish-output)
+  (unwind-protect
+       (loop
+         (let ((line (read-line *standard-input* nil :eof)))
+           (when (eq line :eof)
+             (return))
+           (let* ((quit-p nil)
+                  (output
+                   (with-output-to-string (*standard-output*)
+                     (handler-case
+                         (when (eq (handle-shell-command line) :quit)
+                           (setf quit-p t))
+                       (error (e)
+                         (format t "[Error] ~A~%" e))))))
+             (when (plusp (length output))
+               (write-string output)
+               (unless (char= (char output (1- (length output))) #\Newline)
+                 (terpri)))
+             (format t "<<<SOT_END>>>~%")
+             (finish-output)
+             (when quit-p
+               (return)))))
+    (when (lmdb-store-p *store*)
+      (close-kb)))
+  t)

@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Source of Truth — Local Research Interface</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171a23;
+      --border: #262b38;
+      --text: #e6e9f2;
+      --muted: #8b93a7;
+      --accent: #6c8cff;
+      --green: #3ddc97;
+      --amber: #ffb84d;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      padding: 14px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    header h1 { font-size: 1rem; font-weight: 600; letter-spacing: 0.02em; }
+    .pill {
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #1e2433;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--green); border-color: rgba(61,220,151,0.35); }
+    #chat {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-width: 900px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .msg {
+      padding: 12px 15px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      line-height: 1.5;
+    }
+    .msg.user {
+      align-self: flex-end;
+      background: #1d2742;
+      border-color: #2f4378;
+      max-width: 80%;
+    }
+    .msg.bot {
+      align-self: flex-start;
+      background: var(--panel);
+      width: 100%;
+    }
+    .msg-meta {
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+      font-size: 0.88rem;
+      color: var(--text);
+    }
+    .examples {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .chip {
+      background: #1d2230;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+    .chip:hover { color: var(--text); border-color: var(--accent); }
+    footer {
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 12px 20px 16px;
+    }
+    .controls {
+      max-width: 900px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .modes {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .mode-btn {
+      background: #1b202e;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 5px 11px;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+    .mode-btn.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    form { display: flex; gap: 8px; }
+    input[type="text"] {
+      flex: 1;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 11px 14px;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--accent); }
+    button[type="submit"] {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      padding: 0 20px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button[type="submit"]:disabled { opacity: 0.5; cursor: wait; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Source of Truth — Research Console</h1>
+    <div id="status-pill" class="pill">Connecting...</div>
+  </header>
+
+  <main id="chat">
+    <div class="msg bot">
+      <div class="msg-meta"><span>System</span><span>Read-Only Mode (Raw Lisp Disabled)</span></div>
+      <pre>Ask any plain-English question in Smart mode (checks local 943M-fact LMDB first, falls back to trusted_sources.txt online), or switch to Local Ask (&lt;1 ms) / Force Online.</pre>
+      <div class="examples">
+        <button class="chip" data-mode="smart">Where was Albert Einstein born?</button>
+        <button class="chip" data-mode="smart">Does Earth orbit the Sun?</button>
+        <button class="chip" data-mode="ask">france capital ?c</button>
+        <button class="chip" data-mode="find">mercury</button>
+        <button class="chip" data-mode="online">Did the Roman Empire fall in 476 AD?</button>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <div class="controls">
+      <div class="modes">
+        <button class="mode-btn active" data-mode="smart">Smart (Local → Online)</button>
+        <button class="mode-btn" data-mode="ask">Local Ask (&lt;1ms)</button>
+        <button class="mode-btn" data-mode="online">Force Online</button>
+        <button class="mode-btn" data-mode="find">Find Entity</button>
+        <button class="mode-btn" data-mode="inspect">Inspect</button>
+        <button class="mode-btn" data-mode="explain">Explain</button>
+      </div>
+      <form id="query-form">
+        <input id="query-input" type="text" placeholder="Ask a question or triple (e.g. Where was Einstein born?)" autocomplete="off" />
+        <button id="send-btn" type="submit">Send</button>
+      </form>
+    </div>
+  </footer>
+
+  <script>
+    let currentMode = "smart";
+    const chat = document.getElementById("chat");
+    const form = document.getElementById("query-form");
+    const input = document.getElementById("query-input");
+    const sendBtn = document.getElementById("send-btn");
+    const statusPill = document.getElementById("status-pill");
+
+    function setMode(mode) {
+      currentMode = mode;
+      document.querySelectorAll(".mode-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.mode === mode);
+      });
+    }
+
+    document.querySelectorAll(".mode-btn").forEach(b => {
+      b.addEventListener("click", () => setMode(b.dataset.mode));
+    });
+
+    document.querySelectorAll(".chip").forEach(c => {
+      c.addEventListener("click", () => {
+        setMode(c.dataset.mode);
+        input.value = c.textContent;
+        form.requestSubmit();
+      });
+    });
+
+    function addMsg(role, metaLeft, metaRight, text) {
+      const div = document.createElement("div");
+      div.className = "msg " + role;
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      meta.innerHTML = `<span>${metaLeft}</span><span>${metaRight}</span>`;
+      const pre = document.createElement("pre");
+      pre.textContent = text;
+      div.appendChild(meta);
+      div.appendChild(pre);
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+      return pre;
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status");
+        const data = await res.json();
+        const m = data.status.match(/Beliefs:\s+([\d,]+)/);
+        const beliefs = m ? m[1] : "?";
+        statusPill.textContent = `${beliefs} beliefs · LLM ${data.llm_online ? "Online" : "Warming..."}`;
+        statusPill.classList.add("ok");
+      } catch {
+        statusPill.textContent = "Server Offline";
+      }
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      addMsg("user", `You (${currentMode})`, "", text);
+      const outPre = addMsg("bot", "Source of Truth", "thinking...", "...");
+      sendBtn.disabled = true;
+      try {
+        const res = await fetch("/api/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: currentMode, input: text }),
+        });
+        const data = await res.json();
+        const metaRight = outPre.parentElement.querySelector(".msg-meta span:last-child");
+        if (data.ok) {
+          metaRight.textContent = `${data.mode} · ${data.elapsed_ms} ms`;
+          outPre.textContent = data.output || "(empty)";
+        } else {
+          metaRight.textContent = `blocked (${res.status})`;
+          outPre.textContent = data.error || "Error";
+        }
+      } catch (err) {
+        outPre.textContent = "Network error: " + err;
+      } finally {
+        sendBtn.disabled = false;
+        input.focus();
+      }
+    });
+
+    refreshStatus();
+  </script>
+</body>
+</html>
