@@ -193,33 +193,38 @@ provenance or full S-expression UTF-8 bytes."
 ;;; --------------------------------------------------------------------------
 
 (defstruct memory-store
-  "In-memory triple store with O(1) S, P, O indexes + dedicated label maps."
-  (beliefs    (make-hash-table :test #'equal))
-  (by-s       (make-hash-table :test #'equal))
-  (by-p       (make-hash-table :test #'equal))
-  (by-o       (make-hash-table :test #'equal))
-  (labels-i2l (make-hash-table :test #'equal)) ; entity -> list of label atoms
-  (labels-l2i (make-hash-table :test #'equal))) ; label  -> list of entity atoms
+  "In-memory triple store with O(1) S, P, O indexes + dedicated label & passage maps."
+  (beliefs     (make-hash-table :test #'equal))
+  (by-s        (make-hash-table :test #'equal))
+  (by-p        (make-hash-table :test #'equal))
+  (by-o        (make-hash-table :test #'equal))
+  (labels-i2l  (make-hash-table :test #'equal)) ; entity -> list of label atoms
+  (labels-l2i  (make-hash-table :test #'equal)) ; label  -> list of entity atoms
+  (passages    (make-hash-table :test #'equal)) ; slug   -> passage plist
+  (passage-tok (make-hash-table :test #'equal))) ; token  -> list of slugs
 
 (defstruct lmdb-store
   "LMDB-backed billion-scale store with:
   - Zero-dictionary Q<N>/P<N> 64-bit bit-tagging
   - Fixed 24-byte SPO/POS/OSP B+tree keys + 2-byte compact binary provenance
-  - Dedicated Label DB (labels-i2l + labels-l2i)"
-  (path           nil)
-  (env            nil)
-  (dbi-spo        0 :type integer)
-  (dbi-pos        0 :type integer)
-  (dbi-osp        0 :type integer)
-  (dbi-meta       0 :type integer)
-  (dbi-dict-s2i   0 :type integer)
-  (dbi-dict-i2s   0 :type integer)
-  (dbi-labels-i2l 0 :type integer)
-  (dbi-labels-l2i 0 :type integer)
-  (s2i-cache      (make-hash-table :test #'equal))
-  (i2s-cache      (make-hash-table :test #'eql))
-  (next-id        1 :type integer)
-  (active-txn     nil))
+  - Dedicated Label DB (labels-i2l + labels-l2i)
+  - Verified Passage Store (passages + passage-tok inverted keyword index)"
+  (path            nil)
+  (env             nil)
+  (dbi-spo         0 :type integer)
+  (dbi-pos         0 :type integer)
+  (dbi-osp         0 :type integer)
+  (dbi-meta        0 :type integer)
+  (dbi-dict-s2i    0 :type integer)
+  (dbi-dict-i2s    0 :type integer)
+  (dbi-labels-i2l  0 :type integer)
+  (dbi-labels-l2i  0 :type integer)
+  (dbi-passages    0 :type integer)
+  (dbi-passage-tok 0 :type integer)
+  (s2i-cache       (make-hash-table :test #'equal))
+  (i2s-cache       (make-hash-table :test #'eql))
+  (next-id         1 :type integer)
+  (active-txn      nil))
 
 (defun ensure-store ()
   "Return the active *STORE*, initializing a MEMORY-STORE if none is open."
@@ -251,6 +256,8 @@ or disk beyond actual written pages, and accommodates full Wikidata cleanly)."
                 (i2s  (lmdb-open-dbi txn "dict-i2s"))
                 (li2l (lmdb-open-dbi txn "labels-i2l"))
                 (ll2i (lmdb-open-dbi txn "labels-l2i"))
+                (pass (lmdb-open-dbi txn "passages"))
+                (ptok (lmdb-open-dbi txn "passage-tok"))
                 (next-id (multiple-value-bind (val found-p)
                              (lmdb-get-str txn meta "dict-next-id")
                            (if found-p (parse-integer val) 1))))
@@ -266,6 +273,8 @@ or disk beyond actual written pages, and accommodates full Wikidata cleanly)."
                             :dbi-dict-i2s i2s
                             :dbi-labels-i2l li2l
                             :dbi-labels-l2i ll2i
+                            :dbi-passages pass
+                            :dbi-passage-tok ptok
                             :next-id next-id))
       (unless committed
         (lmdb-abort-txn txn)

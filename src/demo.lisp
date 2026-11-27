@@ -252,9 +252,28 @@
            (assert (ask "pluto is-a planet" :at 1990))
            (assert (= (trust :wikipedia) 90))
            (assert (compiled-function-p (rule-fn (find-rule 'giants-ringed))))
+           ;; 11. V3 Verified Passage Store (LMDB persistence + keyword lookup + forget)
+           (note "Silicon Dangling Bonds"
+                 "Unpaired valence electrons at a silicon surface or Si/SiO2 interface that act as localized electronic states and can be passivated by hydrogen."
+                 :source :nature.com :url "https://www.nature.com" :trust 95 :verified t
+                 :consensus :agreed :confidence 100)
+           (assert (= (passage-count) 1))
+           (let ((hits (lookup "what are dangling bonds on silicon?")))
+             (assert (= (length hits) 1))
+             (assert (string= (getf (first hits) :topic) "SILICON-DANGLING-BONDS")))
+           ;; Verify LMDB reboot survival of Verified Passages!
+           (close-kb)
+           (open-kb tmp-lmdb)
+           (assert (= (passage-count) 1))
+           (multiple-value-bind (def-res origin) (define "Silicon Dangling Bonds" :stream nil)
+             (assert (eq origin :local))
+             (assert (= (length def-res) 1)))
+           (assert (forget-passage "Silicon Dangling Bonds"))
+           (assert (= (passage-count) 0))
+           (assert (null (lookup "silicon dangling bonds")))
            (close-kb)
 
-           (format t "~&All source-of-truth (Phase 1..5) tests PASSED.~%")
+           (format t "~&All source-of-truth (Phase 1..5 + V3 Passages) tests PASSED.~%")
            t)
       (disable-auto-save)
       (close-kb)

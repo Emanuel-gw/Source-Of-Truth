@@ -1,0 +1,288 @@
+;;;; ==========================================================================
+;;;; src/passages.lisp
+;;;;
+;;;; V3 Verified Passage Store — Beyond 3-Word Triples.
+;;;;
+;;;; Not every piece of knowledge fits into a rigid (Subject Predicate Object)
+;;;; triple (e.g., "What is Silicon Dangling Bonds?", mechanisms, explanations,
+;;;; or rich research notes). This module adds an ACID LMDB-backed (and
+;;;; in-memory mirrored) Verified Passage Store with:
+;;;;   - Exact topic-slug lookup (O(log N) B+tree)
+;;;;   - Inverted keyword index (`passage-tok`) for sub-millisecond full-text
+;;;;     retrieval ("VERB EVERYTHING ELSE" queries like `define <anything>`)
+;;;;   - Full provenance: source domain, URL, trust score, verified flag,
+;;;;     consensus status, confidence, and timestamp.
+;;;; ==========================================================================
+
+(in-package #:source-of-truth)
+
+(defparameter *passage-stopwords*
+  '("A" "AN" "THE" "IS" "ARE" "WAS" "WERE" "BE" "BEEN" "BEING"
+    "OF" "IN" "ON" "AT" "TO" "FOR" "WITH" "BY" "FROM" "AS" "INTO" "ABOUT"
+    "AND" "OR" "NOT" "BUT" "IF" "THAT" "THIS" "THESE" "THOSE" "IT" "ITS"
+    "WHAT" "WHO" "WHERE" "WHEN" "WHY" "HOW" "DO" "DOES" "DID" "CAN" "COULD"
+    "EXPLAIN" "DEFINE" "TELL" "ME" "PLEASE" "MEAN" "MEANS" "DEFINITION")
+  "Common English/query words excluded from the passage keyword index.")
+
+(defun passage-tokens (text)
+  "Extract unique uppercase alphanumeric index tokens (>= 2 chars, non-stopword)
+from TEXT."
+  (let ((tokens '())
+        (cur (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)))
+    (flet ((flush ()
+             (when (>= (length cur) 2)
+               (let ((tok (string-upcase (copy-seq cur))))
+                 (unless (member tok *passage-stopwords* :test #'string=)
+                   (pushnew tok tokens :test #'string=))))
+             (setf (fill-pointer cur) 0)))
+      (loop for ch across (or text "") do
+            (if (or (alphanumericp ch) (char= ch #\-))
+                (if (char= ch #\-)
+                    (flush)
+                    (vector-push-extend ch cur))
+                (flush)))
+      (flush))
+    (nreverse tokens)))
+
+(defun canonical-passage-slug (topic)
+  "Normalize TOPIC string into a canonical uppercase hyphenated slug."
+  (let* ((toks (passage-tokens topic)))
+    (if toks
+        (format nil "~{~A~^-~}" toks)
+        (string-upcase (string-trim '(#\Space #\Tab #\Newline #\Return #\? #\. #\!)
+                                    (or topic ""))))))
+
+(defun make-passage-tok-key (tok slug)
+  "Encode inverted index key as UTF-8 bytes: <TOKEN>\\0<SLUG>."
+  (str->octets (concatenate 'string tok (string #\Null) slug)))
+
+(defun make-passage-tok-prefix (tok)
+  "Encode prefix <TOKEN>\\0 for scanning all passage slugs containing TOK."
+  (str->octets (concatenate 'string tok (string #\Null))))
+
+(defun serialize-passage (plist)
+  (str->octets
+   (with-standard-io-syntax
+     (let ((*package* (find-package '#:source-of-truth)))
+       (prin1-to-string plist)))))
+
+(defun deserialize-passage (bytes)
+  (with-standard-io-syntax
+    (let ((*read-eval* nil)
+          (*package* (find-package '#:source-of-truth)))
+      (read-from-string (sb-ext:octets-to-string bytes :external-format :utf-8)))))
+
+(defun store-get-passage (slug &optional (store (ensure-store)))
+  "Fetch a passage plist by canonical SLUG, or NIL if not found."
+  (etypecase store
+    (memory-store
+     (gethash slug (memory-store-passages store)))
+    (lmdb-store
+     (with-store-txn (store :read-only t)
+       (multiple-value-bind (vbytes found-p)
+           (lmdb-get-bytes (lmdb-store-active-txn store)
+                           (lmdb-store-dbi-passages store)
+                           (str->octets slug))
+         (when found-p
+           (deserialize-passage vbytes)))))))
+
+(defun store-delete-passage-tokens (slug old-plist store)
+  "Remove inverted index entries for OLD-PLIST under SLUG."
+  (when old-plist
+    (let ((toks (remove-duplicates
+                 (append (passage-tokens (getf old-plist :title))
+                         (passage-tokens (getf old-plist :topic))
+                         (passage-tokens (getf old-plist :text)))
+                 :test #'string=)))
+      (etypecase store
+        (memory-store
+         (dolist (tok toks)
+           (let ((remaining (remove slug (gethash tok (memory-store-passage-tok store))
+                                    :test #'string=)))
+             (if remaining
+                 (setf (gethash tok (memory-store-passage-tok store)) remaining)
+                 (remhash tok (memory-store-passage-tok store))))))
+        (lmdb-store
+         (let ((txn (lmdb-store-active-txn store))
+               (dbi (lmdb-store-dbi-passage-tok store)))
+           (dolist (tok toks)
+             (lmdb-del-bytes txn dbi (make-passage-tok-key tok slug)))))))))
+
+(defun note (topic text &key (title nil) (source :user) (url "")
+                             (trust nil) (verified t)
+                             (consensus :direct) (confidence 100)
+                             (store (ensure-store)))
+  "Store a rich multi-sentence Verified Passage under TOPIC in the Source of Truth.
+Updates both the primary passage store and the inverted keyword index."
+  (let* ((clean-title (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                   (or title topic)))
+         (clean-text  (string-trim '(#\Space #\Tab #\Newline #\Return) text))
+         (slug        (canonical-passage-slug clean-title))
+         (src-kw      (if (keywordp source)
+                          source
+                          (intern (string-upcase (princ-to-string source)) :keyword)))
+         (eff-trust   (or trust (if verified 90 30)))
+         (plist       (list :topic slug
+                            :title clean-title
+                            :text clean-text
+                            :source src-kw
+                            :url (or url "")
+                            :trust eff-trust
+                            :verified (not (null verified))
+                            :consensus consensus
+                            :confidence confidence
+                            :timestamp (get-universal-time)))
+         (toks        (remove-duplicates
+                       (append (passage-tokens clean-title)
+                               (passage-tokens slug)
+                               (passage-tokens clean-text))
+                       :test #'string=)))
+    (when (zerop (length slug))
+      (error "Passage topic cannot be empty."))
+    (when (zerop (length clean-text))
+      (error "Passage text cannot be empty."))
+    (etypecase store
+      (memory-store
+       (let ((old (gethash slug (memory-store-passages store))))
+         (store-delete-passage-tokens slug old store))
+       (setf (gethash slug (memory-store-passages store)) plist)
+       (dolist (tok toks)
+         (pushnew slug (gethash tok (memory-store-passage-tok store)) :test #'string=)))
+      (lmdb-store
+       (with-store-txn (store :read-only nil)
+         (let* ((txn (lmdb-store-active-txn store))
+                (pdbi (lmdb-store-dbi-passages store))
+                (tdbi (lmdb-store-dbi-passage-tok store))
+                (skey (str->octets slug)))
+           (multiple-value-bind (old-bytes found-p)
+               (lmdb-get-bytes txn pdbi skey)
+             (when found-p
+               (store-delete-passage-tokens slug (deserialize-passage old-bytes) store)))
+           (lmdb-put-bytes txn pdbi skey (serialize-passage plist))
+           (dolist (tok toks)
+             (lmdb-put-bytes txn tdbi (make-passage-tok-key tok slug) +empty-octets+))))))
+    plist))
+
+(defun forget-passage (topic &optional (store (ensure-store)))
+  "Delete the passage stored under TOPIC (or its canonical slug). Returns T if removed."
+  (let ((slug (canonical-passage-slug topic)))
+    (etypecase store
+      (memory-store
+       (let ((old (gethash slug (memory-store-passages store))))
+         (when old
+           (store-delete-passage-tokens slug old store)
+           (remhash slug (memory-store-passages store))
+           t)))
+      (lmdb-store
+       (with-store-txn (store :read-only nil)
+         (let* ((txn (lmdb-store-active-txn store))
+                (pdbi (lmdb-store-dbi-passages store))
+                (skey (str->octets slug)))
+           (multiple-value-bind (old-bytes found-p)
+               (lmdb-get-bytes txn pdbi skey)
+             (when found-p
+               (store-delete-passage-tokens slug (deserialize-passage old-bytes) store)
+               (lmdb-del-bytes txn pdbi skey)
+               t))))))))
+
+(defun passage-count (&optional (store (ensure-store)))
+  "O(1) count of stored Verified Passages."
+  (etypecase store
+    (memory-store (hash-table-count (memory-store-passages store)))
+    (lmdb-store
+     (with-store-txn (store :read-only t)
+       (lmdb-dbi-count (lmdb-store-active-txn store)
+                       (lmdb-store-dbi-passages store))))))
+
+(defun list-passages (&key (limit 50) (store (ensure-store)))
+  "Return up to LIMIT stored passage plists, sorted by title."
+  (let ((out '()))
+    (etypecase store
+      (memory-store
+       (maphash (lambda (_k v) (declare (ignore _k)) (push v out))
+                (memory-store-passages store)))
+      (lmdb-store
+       (with-store-txn (store :read-only t)
+         (lmdb-map-prefix-bytes
+          (lmdb-store-active-txn store)
+          (lmdb-store-dbi-passages store)
+          +empty-octets+
+          (lambda (_k v)
+            (declare (ignore _k))
+            (when (< (length out) limit)
+              (push (deserialize-passage v) out)))))))
+    (sort out #'string< :key (lambda (p) (or (getf p :title) "")))))
+
+(defun format-passage (p &key (stream t))
+  "Pretty-print a Verified Passage with full provenance."
+  (format stream "~&  [~A] ~A (source=~S, trust=~D~@[, ~A~]~@[, conf=~D%~])~%"
+          (if (getf p :verified) "VERIFIED" "UNVERIFIED")
+          (getf p :title)
+          (getf p :source)
+          (getf p :trust 0)
+          (getf p :consensus)
+          (getf p :confidence))
+  (format stream "    ~A~%" (getf p :text))
+  (when (plusp (length (or (getf p :url) "")))
+    (format stream "    URL: ~A~%" (getf p :url))))
+
+(defun lookup (query &key (limit 3) (stream nil) (store (ensure-store)))
+  "Search the Local Verified Passage Store (< 1 ms, offline) by exact topic
+slug or keyword overlap. Returns a ranked list of passage plists."
+  (let* ((q-slug (canonical-passage-slug query))
+         (q-toks (passage-tokens query))
+         (hits   (make-hash-table :test #'equal)))
+    ;; 1. Exact slug hit gets a big boost
+    (let ((exact (store-get-passage q-slug store)))
+      (when exact
+        (setf (gethash q-slug hits) (+ 100 (length q-toks)))))
+    ;; 2. Inverted keyword index scan
+    (when q-toks
+      (etypecase store
+        (memory-store
+         (dolist (tok q-toks)
+           (dolist (slug (gethash tok (memory-store-passage-tok store)))
+             (incf (gethash slug hits 0) 10))))
+        (lmdb-store
+         (with-store-txn (store :read-only t)
+           (let ((txn (lmdb-store-active-txn store))
+                 (tdbi (lmdb-store-dbi-passage-tok store)))
+             (dolist (tok q-toks)
+               (let* ((prefix (make-passage-tok-prefix tok))
+                      (plen (length prefix)))
+                 (lmdb-map-prefix-bytes
+                  txn tdbi prefix
+                  (lambda (k _v)
+                    (declare (ignore _v))
+                    (let ((slug (sb-ext:octets-to-string
+                                 (subseq k plen) :external-format :utf-8)))
+                      (incf (gethash slug hits 0) 10)))))))))))
+    ;; 3. Materialize & rank by (keyword-score + title-bonus + trust/10)
+    (let ((scored '()))
+      (maphash
+       (lambda (slug kw-score)
+         (let ((p (store-get-passage slug store)))
+           (when p
+             (let* ((title-toks (passage-tokens (getf p :title)))
+                    (title-hits (count-if (lambda (t1) (member t1 title-toks :test #'string=))
+                                          q-toks))
+                    ;; Require at least half of query tokens (or exact hit) for multi-word queries
+                    (min-needed (if (<= (length q-toks) 1) 1 (ceiling (length q-toks) 2)))
+                    (matched-toks (floor kw-score 10)))
+               (when (or (>= kw-score 100) (>= matched-toks min-needed))
+                 (push (cons (+ kw-score (* title-hits 15)
+                                (floor (getf p :trust 0) 10))
+                             p)
+                       scored))))))
+       hits)
+      (setf scored (sort scored #'> :key #'car))
+      (let ((results (mapcar #'cdr (subseq scored 0 (min limit (length scored))))))
+        (when stream
+          (if results
+              (progn
+                (format stream "~&[Local Verified Passages] (~D match~:[es~;~]):~%"
+                        (length results) (= (length results) 1))
+                (dolist (p results)
+                  (format-passage p :stream stream)))
+              (format stream "~&No local verified passages matched ~S.~%" query)))
+        results))))

@@ -16,6 +16,7 @@
    (:file "types")
    (:file "lmdb")
    (:file "store")
+   (:file "passages")
    (:file "labels")
    (:file "matcher")
    (:file "parser")

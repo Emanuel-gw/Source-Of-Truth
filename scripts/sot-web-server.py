@@ -32,13 +32,17 @@ LLM_PORT = int(os.environ.get("SOT_LLM_PORT", "8089"))
 
 # Strict allowlist mapping HTTP API modes -> safe read-only sot shell verbs
 ALLOWED_MODES = {
-    "smart":   "q",
-    "ask":     "ask",
-    "online":  "online",
-    "verify":  "online",
-    "find":    "find",
-    "inspect": "inspect",
-    "explain": "explain",
+    "smart":    "q",
+    "ask":      "ask",
+    "online":   "online",
+    "verify":   "online",
+    "define":   "define",
+    "about":    "define",
+    "lookup":   "lookup",
+    "passages": "passages",
+    "find":     "find",
+    "inspect":  "inspect",
+    "explain":  "explain",
 }
 
 

@@ -75,13 +75,17 @@ def translate(question: str) -> dict:
         "- ALWAYS expand surnames, chemical symbols, acronyms, and abbreviations to their full canonical Wikipedia name.\n"
         "- For yes/no questions, fill both subject and object with concrete entity names (hyphenated, no articles like 'the').\n"
         "- Choose the best predicate from the allowed enum (P166=award received, P57=director, P69=educated at, P136=genre).\n"
-        "- Use predicate='UNKNOWN' if the question cannot be expressed with any allowed predicate.\n"
+        "- STRICT RULE: Use predicate='UNKNOWN' if the question asks for a definition, explanation, opinion, comparison, "
+        "or relationship NOT explicitly in the allowed predicate list. NEVER force an unrelated predicate like 'part-of' or 'has-part'.\n"
         "Examples:\n"
         "  'What is the capital of USA?' -> subject='united-states', predicate='capital', object='?x', at=null\n"
         "  'Where was Hitler from?' -> subject='adolf-hitler', predicate='birthplace', object='?x', at=null\n"
         "  'What is Cu number on the periodic table?' -> subject='copper', predicate='atomic-number', object='?x', at=null\n"
         "  'Does Earth orbit the Sun?' -> subject='earth', predicate='orbits', object='sun', at=null\n"
         "  'Was Pluto a planet in 1990?' -> subject='pluto', predicate='is-a', object='planet', at=1990\n"
+        "  'What is Silicon Dangling Bonds?' -> subject='silicon-dangling-bonds', predicate='UNKNOWN', object='?x', at=null\n"
+        "  'Do Palicos pass the Harkness test?' -> subject='palico', predicate='UNKNOWN', object='harkness-test', at=null\n"
+        "  'How does photosynthesis work?' -> subject='photosynthesis', predicate='UNKNOWN', object='?x', at=null\n"
         "Respond ONLY with valid JSON matching the schema."
     )
     payload = json.dumps({

@@ -4,8 +4,10 @@
 # Research Agent (scripts/verify-claim.py).
 #
 # Format: <domain> <trust_score>
-# Lines starting with # are comments. The verifier ONLY gathers evidence from
-# domains listed here and NEVER retains memory between verification calls.
+# Lines starting with # are comments. The verifier queries domains listed here
+# FIRST (Verified Tier). If fewer than 3 verified domains return evidence, safe
+# plain-text unverified sources may be used as a low-trust fallback (trust=30).
+# The agent NEVER executes fetched content and NEVER retains memory between calls.
 
 iau.org            95
 nasa.gov           95
@@ -13,6 +15,8 @@ nature.com         95
 science.org        95
 who.int            90
 cdc.gov            90
+nih.gov            90
+arxiv.org          90
 britannica.com     90
 wikidata.org       85
 wikipedia.org      85

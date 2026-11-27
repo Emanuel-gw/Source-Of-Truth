@@ -38,6 +38,13 @@
    #:status
    #:verify
    #:smart-ask
+   ;; Verified Passage Store verbs (V3: beyond 3-word triples)
+   #:note
+   #:lookup
+   #:define
+   #:forget-passage
+   #:list-passages
+   #:passage-count
    ;; Rules, Exceptions & Constraints verbs
    #:register
    #:except

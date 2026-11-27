@@ -403,10 +403,18 @@ Returns a list of (entity-id :types (...) :description ...)."
          (o (getf plist :object))
          (at (getf plist :at)))
     (if (string-equal p "UNKNOWN")
-        (progn
-          (when stream
-            (format stream "~&[Smart] Question outside local predicates -> checking trusted online sources...~%"))
-          (verify english-question :apply nil :stream stream))
+        (let ((local-passages (lookup english-question :limit 2 :stream nil)))
+          (if local-passages
+              (progn
+                (when stream
+                  (format stream "~&[Local Verified Passage] Found locally (<1 ms, offline):~%")
+                  (dolist (pass local-passages)
+                    (format-passage pass :stream stream)))
+                (values local-passages :local-passage))
+              (progn
+                (when stream
+                  (format stream "~&[Smart] Question outside local triples & passages -> checking multi-source online...~%"))
+                (values (verify english-question :apply nil :stream stream) :online))))
         (let* ((triple-str (format nil "~A ~A ~A" s p o))
                (local-res (ask triple-str :at at)))
           (when stream
@@ -425,10 +433,56 @@ Returns a list of (entity-id :types (...) :description ...)."
                      (when (> (length local-res) 15)
                        (format stream "  ... (+~D more)~%" (- (length local-res) 15))))))
                 (values local-res :local))
-              (progn
-                (when stream
-                  (format stream "~&[Smart] Not found in local DB -> verifying online via trusted_sources.txt...~%"))
-                (values (verify english-question :apply nil :stream stream) :online)))))))
+              (let ((local-passages (lookup english-question :limit 2 :stream nil)))
+                (if local-passages
+                    (progn
+                      (when stream
+                        (format stream "~&[Local Verified Passage] Found locally (<1 ms, offline):~%")
+                        (dolist (pass local-passages)
+                          (format-passage pass :stream stream)))
+                      (values local-passages :local-passage))
+                    (progn
+                      (when stream
+                        (format stream "~&[Smart] Not found in local DB -> verifying online via multi-source consensus...~%"))
+                      (values (verify english-question :apply nil :stream stream) :online)))))))))
+
+(defun define (topic &key (save nil) (stream t))
+  "VERB + EVERYTHING ELSE concept/passage lookup:
+  1. Checks the Local Verified Passage Store first (< 1 ms, offline).
+  2. If not found locally, queries Multi-Source Consensus online.
+  3. When :SAVE T and a verified source backs the result, stores the verified
+     passage locally in LMDB so future lookups are instant and offline."
+  (let ((local (lookup topic :limit 2 :stream nil)))
+    (if local
+        (progn
+          (when stream
+            (format stream "~&[Local Verified Passage] (~D match~:[es~;~]):~%"
+                    (length local) (= (length local) 1))
+            (dolist (p local)
+              (format-passage p :stream stream)))
+          (values local :local))
+        (let* ((query (if (or (search "what " (string-downcase topic))
+                              (search "who " (string-downcase topic))
+                              (search "how " (string-downcase topic))
+                              (search "why " (string-downcase topic)))
+                          topic
+                          (format nil "What is ~A?" topic)))
+               (res (verify query :apply nil :stream stream)))
+          (when (and save (getf res :verified-backed)
+                     (plusp (length (or (getf res :summary) ""))))
+            (note topic (getf res :summary)
+                  :title topic
+                  :source (getf res :source-domain)
+                  :url (getf res :source-url)
+                  :trust (getf res :trust-score 0)
+                  :verified t
+                  :consensus (getf res :consensus)
+                  :confidence (getf res :confidence 0))
+            (when stream
+              (format stream "  [Saved] Cached verified passage ~S locally in LMDB.~%" topic)))
+          (when (and save (not (getf res :verified-backed)) stream)
+            (format stream "  [Skipped Save] No verified source backed this answer; refusing to cache unverified passage.~%"))
+          (values res :online)))))
 
 (defun verify (claim &key (apply nil) (stream t))
   "Invoke the stateless, zero-memory Local Research Agent (scripts/verify-claim.py)
@@ -458,46 +512,83 @@ bounds."
                   (let ((*read-eval* nil)
                         (*package* *sot-package*))
                     (read-from-string output))))
-         (verdict (getf plist :verdict))
-         (vfrom   (getf plist :valid-from))
-         (vto     (getf plist :valid-to))
-         (domain  (getf plist :source-domain))
-         (url     (getf plist :source-url))
-         (score   (getf plist :trust-score 0))
-         (quote   (getf plist :evidence-quote))
-         (summary (getf plist :summary)))
+         (verdict   (getf plist :verdict))
+         (consensus (getf plist :consensus))
+         (conf      (getf plist :confidence 0))
+         (vbacked   (getf plist :verified-backed))
+         (vfrom     (getf plist :valid-from))
+         (vto       (getf plist :valid-to))
+         (domain    (getf plist :source-domain))
+         (url       (getf plist :source-url))
+         (score     (getf plist :trust-score 0))
+         (quote     (getf plist :evidence-quote))
+         (summary   (getf plist :summary))
+         (vcount    (getf plist :verified-count 0))
+         (ucount    (getf plist :unverified-count 0))
+         (acount    (getf plist :agreeing-count 0))
+         (tcount    (getf plist :total-sources 0))
+         (sources   (getf plist :sources)))
     (when stream
-      (format stream "~&=== Stateless Verification: ~S ===~%" claim-str)
-      (format stream "  Verdict:  ~A~@[ [valid ~A..~A)~]~%"
+      (format stream "~&=== Stateless Multi-Source Verification: ~S ===~%" claim-str)
+      (format stream "  Verdict:   ~A~@[ [valid ~A..~A)~]~%"
               verdict (or vfrom (when vto "...")) (or vto (when vfrom "present")))
-      (format stream "  Source:   ~A (trust=~D)~%" domain score)
+      (when consensus
+        (format stream "  Consensus: ~A (confidence=~D%, ~D/~D agreeing | ~D verified, ~D unverified)~%"
+                consensus conf acount tcount vcount ucount))
+      (format stream "  Primary:   ~A (trust=~D~:[ [UNVERIFIED]~;~])~%"
+              domain score (or vbacked (>= score 50)))
       (when (plusp (length url))
-        (format stream "  URL:      ~A~%" url))
+        (format stream "  URL:       ~A~%" url))
       (when (plusp (length quote))
-        (format stream "  Quote:    ~S~%" quote))
+        (format stream "  Quote:     ~S~%" quote))
       (when (plusp (length summary))
-        (format stream "  Summary:  ~A~%" summary)))
+        (format stream "  Summary:   ~A~%" summary))
+      (when sources
+        (format stream "  Sources checked (~D):~%" (length sources))
+        (dolist (s sources)
+          (format stream "    - [~A] ~A (trust=~D) -> ~A~%"
+                  (if (getf s :verified) "VERIFIED" "UNVERIFIED")
+                  (getf s :domain)
+                  (getf s :trust 0)
+                  (getf s :verdict)))))
     (when apply
       (let* ((tokens (tokenize-string claim-str)))
-        (when (= (length tokens) 3)
-          (let ((src-kw (intern (string-upcase domain) :keyword)))
-            (when (plusp score)
-              (trust src-kw score))
-            (case verdict
-              (:true
-               (tell claim-str :source src-kw :from vfrom :to vto)
-               (when stream (format stream "  [Applied] Asserted with source ~S.~%" src-kw)))
-              (:changed
-               (let ((tr (disambiguate-tell-triple (parse-triple claim-str))))
-                 (retract-belief tr :only-active t)
-                 (tell tr :source src-kw :from vfrom :to vto :disambiguate nil)
-                 (when stream
-                   (format stream "  [Applied] Closed present belief and recorded historical [~A..~A).~%"
-                           vfrom vto))))
-              (:false
-               (let ((tr (disambiguate-tell-triple (parse-triple claim-str))))
-                 (retract-belief tr :only-active t)
-                 (when stream (format stream "  [Applied] Retracted refuted active belief.~%")))))))))
+        (if (not vbacked)
+            (when stream
+              (format stream "  [Skipped Apply] No verified source backed this verdict; refusing to auto-write unverified claim.~%"))
+            (if (= (length tokens) 3)
+                (let ((src-kw (intern (string-upcase domain) :keyword)))
+                  (when (plusp score)
+                    (trust src-kw score))
+                  (case verdict
+                    (:true
+                     (tell claim-str :source src-kw :from vfrom :to vto)
+                     (when stream (format stream "  [Applied] Asserted with source ~S.~%" src-kw)))
+                    (:changed
+                     (let ((tr (disambiguate-tell-triple (parse-triple claim-str))))
+                       (retract-belief tr :only-active t)
+                       (tell tr :source src-kw :from vfrom :to vto :disambiguate nil)
+                       (when stream
+                         (format stream "  [Applied] Closed present belief and recorded historical [~A..~A).~%"
+                                 vfrom vto))))
+                    (:false
+                     (let ((tr (disambiguate-tell-triple (parse-triple claim-str))))
+                       (retract-belief tr :only-active t)
+                       (when stream (format stream "  [Applied] Retracted refuted active belief.~%"))))))
+                ;; Non-triple (complex question / concept): save as Verified Passage!
+                (when (and (plusp (length (or summary "")))
+                           (member verdict '(:answered :true :changed)))
+                  (note claim-str summary
+                        :title claim-str
+                        :source domain
+                        :url url
+                        :trust score
+                        :verified t
+                        :consensus consensus
+                        :confidence conf)
+                  (when stream
+                    (format stream "  [Saved Passage] Stored verified passage locally in LMDB (slug: ~A).~%"
+                            (canonical-passage-slug claim-str))))))))
     plist))
 
 (defun status (&key (stream t))
@@ -511,6 +602,7 @@ FORBID constraints, trust scores, and open conflicts."
         (format stream "Backend:     In-Memory Indexed Store~%"))
     (format stream "Beliefs:     ~:D~%" (store-belief-count))
     (format stream "Labels:      ~:D~%" (store-label-count))
+    (format stream "Passages:    ~:D~%" (passage-count))
     (format stream "Conflicts:   ~D (policy: ~S)~%" (length *conflicts*) *conflict-policy*)
     (let ((rules (list-rules)))
       (format stream "~%Rules (~D):~%" (length rules))
