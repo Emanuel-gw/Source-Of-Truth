@@ -38,10 +38,11 @@
    #:status
    #:verify
    #:smart-ask
-   ;; Verified Passage Store verbs (V3: beyond 3-word triples)
+   ;; Verified Passage Store & Personal Library verbs (V3: beyond 3-word triples)
    #:note
    #:lookup
    #:define
+   #:ingest
    #:forget-passage
    #:list-passages
    #:passage-count

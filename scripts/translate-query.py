@@ -2,13 +2,20 @@
 """
 scripts/translate-query.py
 
-Zero-memory English -> Canonical 3-word Triple translator using the local
-llama-server (Dolphin 3B) with JSON-schema constrained decoding.
+V3 3-Way Intent Router + Zero-Memory Triple Translator.
+
+Routes every incoming natural-language query into one of 3 intents:
+  1. FACT    ("Where was Einstein born?")      -> Triple Graph (LMDB)
+  2. EXPLAIN ("What is a silicon dangling bond?") -> Verified Passage Store / Online Synthesis
+  3. VERIFY  ("Is Pluto a planet?")            -> Graph + Temporal/Conflict Check + Verifier
+
+Uses a 0ms deterministic pre-router for obvious EXPLAIN/DEFINE queries (so
+local Passage Store & Personal Library hits answer in <1ms without waiting for
+the LLM), and falls back to a single JSON-schema constrained 3B LLM call for
+everything else.
 
 Outputs a Lisp plist:
-  (:SUBJECT "FRANCE" :PREDICATE "CAPITAL" :OBJECT "?X" :AT NIL)
-so Common Lisp can immediately query the 943M-fact local LMDB first and
-automatically fall back to online stateless verification if not found!
+  (:INTENT :FACT :TOPIC "capital of France" :SUBJECT "FRANCE" :PREDICATE "CAPITAL" :OBJECT "?X" :AT NIL)
 """
 
 import json
@@ -30,9 +37,23 @@ PREDICATE_MAP = {
     "GENRE": "P136",
 }
 
+RELATION_HINT_RE = re.compile(
+    r"\b(capital|born|birthplace|atomic\s+number|periodic\s+table|symbol|author|wrote|director|directed|"
+    r"continent|country|located|orbits?|citizen|occupation|educated|genre|award|population|part\s+of)\b",
+    re.I,
+)
+
+OBVIOUS_EXPLAIN_RE = re.compile(
+    r"^\s*(?:explain|define|describe|tell\s+me\s+about|what\s+is\s+(?:a|an)\s+|what\s+are\s+|"
+    r"how\s+(?:do|does|did)\s+|why\s+(?:do|does|did)\s+)(.+?)[?!.\s]*$",
+    re.I,
+)
+
 TRANSLATE_SCHEMA = {
     "type": "object",
     "properties": {
+        "intent": {"type": "string", "enum": ["FACT", "EXPLAIN", "VERIFY"]},
+        "topic": {"type": "string", "maxLength": 80},
         "subject": {"type": "string", "maxLength": 64},
         "predicate": {
             "type": "string",
@@ -46,7 +67,7 @@ TRANSLATE_SCHEMA = {
         "object": {"type": "string", "maxLength": 64},
         "at": {"type": ["integer", "null"]},
     },
-    "required": ["subject", "predicate", "object", "at"],
+    "required": ["intent", "topic", "subject", "predicate", "object", "at"],
     "additionalProperties": False,
 }
 
@@ -61,8 +82,21 @@ def clean_term(val: str) -> str:
 
 
 def to_lisp_str(s: str) -> str:
-    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = (s or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
     return f'"{escaped}"'
+
+
+def detect_obvious_explain(question: str) -> str | None:
+    """0ms fast path: if QUESTION is clearly an open-ended conceptual/definitional
+    request (not a simple Wikidata relation), extract and return the cleaned topic."""
+    if RELATION_HINT_RE.search(question):
+        return None
+    m = OBVIOUS_EXPLAIN_RE.match(question)
+    if m:
+        topic = re.sub(r"\s+work$", "", m.group(1).strip(), flags=re.I).strip(" ?!.")
+        if topic:
+            return topic
+    return None
 
 
 def ensure_server():
@@ -75,24 +109,25 @@ def ensure_server():
 def translate(question: str) -> dict:
     ensure_server()
     system_prompt = (
-        "Translate the user's English question or claim into ONE 3-part knowledge-graph triple "
-        "(subject, predicate, object) plus optional integer year 'at'.\n"
-        "Rules:\n"
-        "- Use '?x' for the unknown slot being asked about.\n"
+        "You are a 3-Way Intent Router and Knowledge-Graph Triple Translator.\n"
+        "First classify INTENT:\n"
+        "- FACT: asks for a specific factual relation/attribute (who/where/when/what capital/atomic number/director).\n"
+        "- EXPLAIN: asks for a definition, concept, mechanism, or open-ended explanation ('What is X?', 'How does X work?').\n"
+        "- VERIFY: a yes/no question or factual claim to verify ('Is Pluto a planet?', 'Does Earth orbit the Sun?', 'Was X true in 1990?').\n"
+        "Set 'topic' to the clean core concept/entity phrase (strip 'What is', 'Explain', etc.).\n"
+        "Then translate into ONE 3-part triple (subject, predicate, object) + optional integer year 'at':\n"
+        "- Use '?x' for the unknown slot in FACT questions.\n"
         "- ALWAYS expand surnames, chemical symbols, acronyms, and abbreviations to their full canonical Wikipedia name.\n"
-        "- For yes/no questions, fill both subject and object with concrete entity names (hyphenated, no articles like 'the').\n"
-        "- Choose the best predicate from the allowed enum.\n"
-        "- STRICT RULE: Use predicate='UNKNOWN' if the question asks for a definition, explanation, opinion, comparison, "
-        "or relationship NOT explicitly in the allowed predicate list. NEVER force an unrelated predicate like 'part-of' or 'has-part'.\n"
+        "- For VERIFY yes/no claims, fill both subject and object with concrete entity names.\n"
+        "- STRICT RULE: Use predicate='UNKNOWN' if intent='EXPLAIN' or the relationship is NOT explicitly in the allowed predicate list.\n"
         "Examples:\n"
-        "  'What is the capital of USA?' -> subject='united-states', predicate='capital', object='?x', at=null\n"
-        "  'Where was Hitler from?' -> subject='adolf-hitler', predicate='birthplace', object='?x', at=null\n"
-        "  'What is Cu number on the periodic table?' -> subject='copper', predicate='atomic-number', object='?x', at=null\n"
-        "  'Does Earth orbit the Sun?' -> subject='earth', predicate='orbits', object='sun', at=null\n"
-        "  'Was Pluto a planet in 1990?' -> subject='pluto', predicate='is-a', object='planet', at=1990\n"
-        "  'What is Silicon Dangling Bonds?' -> subject='silicon-dangling-bonds', predicate='UNKNOWN', object='?x', at=null\n"
-        "  'Do Palicos pass the Harkness test?' -> subject='palico', predicate='UNKNOWN', object='harkness-test', at=null\n"
-        "  'How does photosynthesis work?' -> subject='photosynthesis', predicate='UNKNOWN', object='?x', at=null\n"
+        "  'What is the capital of USA?' -> intent='FACT', topic='capital of United States', subject='united-states', predicate='capital', object='?x', at=null\n"
+        "  'Where was Hitler from?' -> intent='FACT', topic='Adolf Hitler birthplace', subject='adolf-hitler', predicate='birthplace', object='?x', at=null\n"
+        "  'What is Cu number on the periodic table?' -> intent='FACT', topic='Copper atomic number', subject='copper', predicate='atomic-number', object='?x', at=null\n"
+        "  'Does Earth orbit the Sun?' -> intent='VERIFY', topic='Earth orbits Sun', subject='earth', predicate='orbits', object='sun', at=null\n"
+        "  'Was Pluto a planet in 1990?' -> intent='VERIFY', topic='Pluto planet 1990', subject='pluto', predicate='is-a', object='planet', at=1990\n"
+        "  'What is Silicon Dangling Bonds?' -> intent='EXPLAIN', topic='Silicon Dangling Bonds', subject='silicon-dangling-bonds', predicate='UNKNOWN', object='?x', at=null\n"
+        "  'Do Palicos pass the Harkness test?' -> intent='VERIFY', topic='Palicos Harkness test', subject='palico', predicate='UNKNOWN', object='harkness-test', at=null\n"
         "Respond ONLY with valid JSON matching the schema."
     )
     payload = json.dumps({
@@ -102,11 +137,11 @@ def translate(question: str) -> dict:
         ],
         "temperature": 0.0,
         "repeat_penalty": 1.1,
-        "max_tokens": 120,
+        "max_tokens": 160,
         "response_format": {
             "type": "json_schema",
             "json_schema": {
-                "name": "triple_translation",
+                "name": "intent_and_triple",
                 "strict": True,
                 "schema": TRANSLATE_SCHEMA,
             },
@@ -127,13 +162,29 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(1)
     q = " ".join(sys.argv[1:]).strip()
+
+    # 0ms deterministic fast-path for obvious EXPLAIN/DEFINE queries
+    fast_topic = detect_obvious_explain(q)
+    if fast_topic:
+        slug = clean_term(fast_topic)
+        print(
+            f"(:INTENT :EXPLAIN :TOPIC {to_lisp_str(fast_topic)} "
+            f":SUBJECT {to_lisp_str(slug)} :PREDICATE \"UNKNOWN\" :OBJECT \"?X\" :AT NIL)"
+        )
+        return
+
     res = translate(q)
+    intent = (res.get("intent") or "FACT").upper()
+    topic = (res.get("topic") or q).strip()
     s = clean_term(res["subject"])
     raw_p = res["predicate"].upper()
     p = PREDICATE_MAP.get(raw_p, raw_p)
     o = clean_term(res["object"])
     at = "NIL" if res.get("at") is None else str(int(res["at"]))
-    print(f"(:SUBJECT {to_lisp_str(s)} :PREDICATE {to_lisp_str(p)} :OBJECT {to_lisp_str(o)} :AT {at})")
+    print(
+        f"(:INTENT :{intent} :TOPIC {to_lisp_str(topic)} "
+        f":SUBJECT {to_lisp_str(s)} :PREDICATE {to_lisp_str(p)} :OBJECT {to_lisp_str(o)} :AT {at})"
+    )
 
 
 if __name__ == "__main__":

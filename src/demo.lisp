@@ -271,9 +271,27 @@
            (assert (forget-passage "Silicon Dangling Bonds"))
            (assert (= (passage-count) 0))
            (assert (null (lookup "silicon dangling bonds")))
+
+           ;; 12. V3 Personal Library Ingestion (Markdown -> LMDB Verified Passages)
+           (let ((tmp-doc "/tmp/sot-test-library-note.md"))
+             (unwind-protect
+                  (progn
+                    (with-open-file (out tmp-doc :direction :output :if-exists :supersede)
+                      (format out "# Silicon Dangling Bonds~%~%Unpaired valence electrons at a silicon surface or interface that act as localized electronic defect states.~%"))
+                    (multiple-value-bind (np _nt nf)
+                        (ingest tmp-doc :source :my-textbook :trust 98 :stream nil)
+                      (declare (ignore _nt))
+                      (assert (= nf 1))
+                      (assert (= np 1))
+                      (assert (= (trust :my-textbook) 98)))
+                    (let ((hits (lookup "silicon dangling bonds")))
+                      (assert (= (length hits) 1))
+                      (assert (eq (getf (first hits) :source) :my-textbook))
+                      (assert (= (getf (first hits) :trust) 98))))
+               (when (probe-file tmp-doc) (delete-file tmp-doc))))
            (close-kb)
 
-           (format t "~&All source-of-truth (Phase 1..5 + V3 Passages) tests PASSED.~%")
+           (format t "~&All source-of-truth (Phase 1..5 + V3 Passages & Library) tests PASSED.~%")
            t)
       (disable-auto-save)
       (close-kb)

@@ -22,3 +22,6 @@ demo-*.lisp
 
 # Local SearXNG secret config
 searxng/settings.yml
+
+# Personal library PDFs (keep personal textbooks local)
+library/*.pdf

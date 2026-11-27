@@ -383,13 +383,14 @@ Returns a list of (entity-id :types (...) :description ...)."
     as-subject))
 
 (defun smart-ask (english-question &key (stream t))
-  "Natural-language smart query:
-  1. Uses the stateless local 3B model to translate ENGLISH-QUESTION into a
-     canonical 3-word triple (S P O) + optional :AT year.
-  2. Checks the local 943M-fact LMDB Source of Truth FIRST (< 1 ms, offline).
-  3. If found locally, returns the verified local answer immediately.
-  4. If not found locally (or unmappable to a known predicate), automatically
-     falls back to stateless online verification against trusted_sources.txt!"
+  "V3 3-Way Intent Router + Neuro-Symbolic Query Engine:
+  Routes ENGLISH-QUESTION first via scripts/translate-query.py:
+    1. :EXPLAIN ('What is a silicon dangling bond?') -> Local Verified Passage
+       Store (<1 ms, offline) -> Multi-Source Consensus on cleaned topic.
+    2. :VERIFY  ('Is Pluto a planet?') -> Local Triple Graph (+ :AT temporal &
+       open conflict check) -> Local Passages -> Stateless Multi-Source Consensus.
+    3. :FACT    ('Where was Einstein born?') -> Local 943M-fact Triple Graph
+       -> Local Passages -> Stateless Multi-Source Consensus."
   (let* ((output (uiop:run-program
                   (list "python3" "scripts/translate-query.py" english-question)
                   :output :string
@@ -398,53 +399,125 @@ Returns a list of (entity-id :types (...) :description ...)."
                   (let ((*read-eval* nil)
                         (*package* *sot-package*))
                     (read-from-string output))))
-         (s (getf plist :subject))
-         (p (getf plist :predicate))
-         (o (getf plist :object))
-         (at (getf plist :at)))
-    (if (string-equal p "UNKNOWN")
-        (let ((local-passages (lookup english-question :limit 2 :stream nil)))
-          (if local-passages
+         (intent (or (getf plist :intent) :fact))
+         (topic  (or (getf plist :topic) english-question))
+         (s      (getf plist :subject))
+         (p      (getf plist :predicate))
+         (o      (getf plist :object))
+         (at     (getf plist :at)))
+    (case intent
+      (:explain
+       (when stream
+         (format stream "~&[Router] Intent=EXPLAIN (topic: ~S)~%" topic))
+       (let ((local-passages (lookup topic :limit 2 :stream nil)))
+         (if local-passages
+             (progn
+               (when stream
+                 (format stream "~&[Local Verified Passage] Found locally (<1 ms, offline):~%")
+                 (dolist (pass local-passages)
+                   (format-passage pass :stream stream)))
+               (values local-passages :local-passage))
+             (progn
+               (when stream
+                 (format stream "~&[Router] Not in local passages -> multi-source online synthesis for ~S...~%" topic))
+               (values (verify (format nil "What is ~A?" topic) :apply nil :stream stream) :online)))))
+      (otherwise
+       (if (string-equal p "UNKNOWN")
+           (let ((local-passages (lookup topic :limit 2 :stream nil)))
+             (when stream
+               (format stream "~&[Router] Intent=~A (outside local predicates)~%" intent))
+             (if local-passages
+                 (progn
+                   (when stream
+                     (format stream "~&[Local Verified Passage] Found locally (<1 ms, offline):~%")
+                     (dolist (pass local-passages)
+                       (format-passage pass :stream stream)))
+                   (values local-passages :local-passage))
+                 (progn
+                   (when stream
+                     (format stream "~&[Router] Checking multi-source online...~%"))
+                   (values (verify english-question :apply nil :stream stream) :online))))
+           (let* ((triple-str (format nil "~A ~A ~A" s p o))
+                  (local-res (ask triple-str :at at)))
+             (when stream
+               (format stream "~&[Router] Intent=~A -> (~A ~A ~A)~@[ :at ~D~]~%"
+                       intent s p o at))
+             (if local-res
+                 (progn
+                   (when stream
+                     (format stream "~&[Local Source of Truth] Verified locally:~%")
+                     (cond
+                       ((eq local-res t)
+                        (format stream "  TRUE~@[ (at ~D)~]~%" at))
+                       ((listp local-res)
+                        (hydrate-wikidata-labels local-res)
+                        (dolist (item (subseq local-res 0 (min (length local-res) 15)))
+                          (format stream "  - ~A~%" (entity-display-name item)))
+                        (when (> (length local-res) 15)
+                          (format stream "  ... (+~D more)~%" (- (length local-res) 15)))))
+                     (when (and (eq intent :verify) *conflicts*)
+                       (format stream "  [Note] ~D open conflict~:P currently flagged in KB (run 'conflicts' to inspect).~%"
+                               (length *conflicts*))))
+                   (values local-res :local))
+                 (let ((local-passages (lookup topic :limit 2 :stream nil)))
+                   (if local-passages
+                       (progn
+                         (when stream
+                           (format stream "~&[Local Verified Passage] Found locally (<1 ms, offline):~%")
+                           (dolist (pass local-passages)
+                             (format-passage pass :stream stream)))
+                         (values local-passages :local-passage))
+                       (progn
+                         (when stream
+                           (format stream "~&[Router] Not found in local DB -> verifying online via multi-source consensus...~%"))
+                         (values (verify english-question :apply nil :stream stream) :online)))))))))))
+
+(defun ingest (&optional (path "library/") &key (source nil) (trust 95)
+                                                (extract-triples nil) (stream t))
+  "V3 Personal Library Ingestion: chunk & index local PDFs, Markdown, and text
+files from PATH into the LMDB Verified Passage Store with exact file/page
+provenance, and optionally extract key (S P O) triples into LMDB."
+  (let* ((cmd (append (list "python3" "scripts/ingest-library.py" "--sexp" path
+                            "--trust" (princ-to-string trust))
+                      (when source (list "--source" (princ-to-string source)))
+                      (when extract-triples (list "--extract-triples"))))
+         (output (uiop:run-program cmd :output :string :ignore-error-status nil))
+         (plist (with-standard-io-syntax
+                  (let ((*read-eval* nil)
+                        (*package* *sot-package*))
+                    (read-from-string output))))
+         (nfiles   (getf plist :files 0))
+         (passages (getf plist :passages))
+         (triples  (getf plist :triples))
+         (saved-p  0)
+         (saved-t  0))
+    (with-batch
+      (dolist (p passages)
+        (let ((src-kw (intern (string-upcase (getf p :source "LIBRARY")) :keyword))
+              (tr-val (getf p :trust trust)))
+          (trust src-kw tr-val)
+          (note (getf p :title) (getf p :text)
+                :title (getf p :title)
+                :source src-kw
+                :url (getf p :url "")
+                :trust tr-val
+                :verified t
+                :consensus :library
+                :confidence 100)
+          (incf saved-p)))
+      (dolist (tr triples)
+        (let ((src-kw (intern (string-upcase (getf tr :source "LIBRARY")) :keyword))
+              (tr-val (getf tr :trust trust)))
+          (trust src-kw tr-val)
+          (handler-case
               (progn
-                (when stream
-                  (format stream "~&[Local Verified Passage] Found locally (<1 ms, offline):~%")
-                  (dolist (pass local-passages)
-                    (format-passage pass :stream stream)))
-                (values local-passages :local-passage))
-              (progn
-                (when stream
-                  (format stream "~&[Smart] Question outside local triples & passages -> checking multi-source online...~%"))
-                (values (verify english-question :apply nil :stream stream) :online))))
-        (let* ((triple-str (format nil "~A ~A ~A" s p o))
-               (local-res (ask triple-str :at at)))
-          (when stream
-            (format stream "~&[Smart] Translated -> (~A ~A ~A)~@[ :at ~D~]~%" s p o at))
-          (if local-res
-              (progn
-                (when stream
-                  (format stream "~&[Local Source of Truth] Verified locally:~%")
-                  (cond
-                    ((eq local-res t)
-                     (format stream "  TRUE~%"))
-                    ((listp local-res)
-                     (hydrate-wikidata-labels local-res)
-                     (dolist (item (subseq local-res 0 (min (length local-res) 15)))
-                       (format stream "  - ~A~%" (entity-display-name item)))
-                     (when (> (length local-res) 15)
-                       (format stream "  ... (+~D more)~%" (- (length local-res) 15))))))
-                (values local-res :local))
-              (let ((local-passages (lookup english-question :limit 2 :stream nil)))
-                (if local-passages
-                    (progn
-                      (when stream
-                        (format stream "~&[Local Verified Passage] Found locally (<1 ms, offline):~%")
-                        (dolist (pass local-passages)
-                          (format-passage pass :stream stream)))
-                      (values local-passages :local-passage))
-                    (progn
-                      (when stream
-                        (format stream "~&[Smart] Not found in local DB -> verifying online via multi-source consensus...~%"))
-                      (values (verify english-question :apply nil :stream stream) :online)))))))))
+                (tell (getf tr :triple) :source src-kw :disambiguate nil)
+                (incf saved-t))
+            (error () nil)))))
+    (when stream
+      (format stream "~&[Personal Library] Ingested ~D file~:P -> ~D verified passage~:P~@[ + ~D triple~:P~] (trust=~D).~%"
+              nfiles saved-p (when (plusp saved-t) saved-t) trust))
+    (values saved-p saved-t nfiles)))
 
 (defun define (topic &key (save nil) (stream t))
   "VERB + EVERYTHING ELSE concept/passage lookup:
