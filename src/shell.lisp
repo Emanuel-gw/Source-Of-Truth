@@ -167,6 +167,7 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand (capped to avoid E2B
 When :ALLOW-EVAL NIL, raw Lisp expressions starting with '(' are rejected.
 When :READ-ONLY T, all mutating verbs and :APPLY/:SAVE flags are rejected."
   (let ((*package* *sot-package*)
+        (*auto-hydrate-labels* (and *auto-hydrate-labels* (not read-only)))
         (trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) line)))
     (when (zerop (length trimmed))
       (return-from handle-shell-command nil))
@@ -438,35 +439,36 @@ Optionally opens an LMDB database at KB-PATH first."
   "Machine-readable persistent REPL loop for the HTTP & MCP servers.
 Defaults to :ALLOW-EVAL NIL. Pass :READ-ONLY T for the public HTTP server so
 write verbs and :APPLY/:SAVE are enforced inside Common Lisp itself."
-  (when kb-path
-    (open-kb kb-path))
-  (format t "<<<SOT_READY>>>~%")
-  (finish-output)
-  (unwind-protect
-       (loop
-         (let ((line (read-line *standard-input* nil :eof)))
-           (when (eq line :eof)
-             (return))
-           (let* ((quit-p nil)
-                  (output
-                   (with-output-to-string (*standard-output*)
-                     (handler-case
-                         (when (eq (handle-shell-command line
-                                                         :allow-eval allow-eval
-                                                         :read-only read-only)
-                                   :quit)
-                           (setf quit-p t))
-                       (error (e)
-                         (format t "[Error] ~A~%" e))))))
-             (let ((safe-out (sanitize-worker-output output)))
-               (when (plusp (length safe-out))
-                 (write-string safe-out)
-                 (unless (char= (char safe-out (1- (length safe-out))) #\Newline)
-                   (terpri))))
-             (format t "<<<SOT_END>>>~%")
-             (finish-output)
-             (when quit-p
-               (return)))))
-    (when (lmdb-store-p *store*)
-      (close-kb)))
+  (let ((*auto-hydrate-labels* (and *auto-hydrate-labels* (not read-only))))
+    (when kb-path
+      (open-kb kb-path))
+    (format t "<<<SOT_READY>>>~%")
+    (finish-output)
+    (unwind-protect
+         (loop
+           (let ((line (read-line *standard-input* nil :eof)))
+             (when (eq line :eof)
+               (return))
+             (let* ((quit-p nil)
+                    (output
+                     (with-output-to-string (*standard-output*)
+                       (handler-case
+                           (when (eq (handle-shell-command line
+                                                           :allow-eval allow-eval
+                                                           :read-only read-only)
+                                     :quit)
+                             (setf quit-p t))
+                         (error (e)
+                           (format t "[Error] ~A~%" e))))))
+               (let ((safe-out (sanitize-worker-output output)))
+                 (when (plusp (length safe-out))
+                   (write-string safe-out)
+                   (unless (char= (char safe-out (1- (length safe-out))) #\Newline)
+                     (terpri))))
+               (format t "<<<SOT_END>>>~%")
+               (finish-output)
+               (when quit-p
+                 (return)))))
+      (when (lmdb-store-p *store*)
+        (close-kb))))
   t)

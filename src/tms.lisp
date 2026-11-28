@@ -152,29 +152,30 @@ on LMDB so retracting a fact on an 882M-fact database never full-scans!"
         (retracted (copy-list initial-triples)))
     (with-store-txn (store :read-only nil)
       (loop while queue do
-        (let ((gone (pop queue))
-              (updated '())
-              (newly-empty '()))
+        (let* ((gone (pop queue))
+               ;; Capture LMDB reverse-index dependents BEFORE unindex-belief-dependents clears them!
+               (cands (when (lmdb-store-p store)
+                        (gethash gone *derived-by-premise*)))
+               (updated '())
+               (newly-empty '()))
           (unindex-belief-dependents gone)
           (if (lmdb-store-p store)
               ;; O(1) reverse-index lookup on LMDB (never scan 882M base beliefs!)
-              (let ((cands (gethash gone *derived-by-premise*)))
-                (remhash gone *derived-by-premise*)
-                (dolist (triple cands)
-                  (let ((belief-obj (store-get-belief triple store)))
-                    (when belief-obj
-                      (let* ((old-justs (belief-justifications belief-obj))
-                             (remaining
-                               (remove-if
-                                (lambda (j)
-                                  (and (eq (justification-kind j) :derived)
-                                       (member gone (justification-premises j) :test #'equal)))
-                                old-justs)))
-                        (when (< (length remaining) (length old-justs))
-                          (setf (belief-justifications belief-obj) remaining)
-                          (if (null remaining)
-                              (push triple newly-empty)
-                              (push (cons triple belief-obj) updated))))))))
+              (dolist (triple cands)
+                (let ((belief-obj (store-get-belief triple store)))
+                  (when belief-obj
+                    (let* ((old-justs (belief-justifications belief-obj))
+                           (remaining
+                             (remove-if
+                              (lambda (j)
+                                (and (eq (justification-kind j) :derived)
+                                     (member gone (justification-premises j) :test #'equal)))
+                              old-justs)))
+                      (when (< (length remaining) (length old-justs))
+                        (setf (belief-justifications belief-obj) remaining)
+                        (if (null remaining)
+                            (push triple newly-empty)
+                            (push (cons triple belief-obj) updated)))))))
               ;; Small in-memory store: scan hash table directly
               (store-map-beliefs
                (lambda (triple belief-obj)

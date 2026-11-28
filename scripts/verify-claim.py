@@ -92,8 +92,11 @@ PLAN_SCHEMA = {
 
 
 GUIDE_QUERY_RE = re.compile(
-    r"^\s*(how\s+to|how\s+do|how\s+does|steps\s+to|guide\s+to|recipe\s+for|"
-    r"solutions?\s+for|ways\s+to|treatments?\s+for|explain|define|describe|what\s+is\s+(?:a|an)\b|what\s+are)\b",
+    r"^\s*(?:explain|define|describe|tell\s+me\s+about|what\s+is\s+(?:a|an)\b|what\s+are\b|"
+    r"what\s+(?:should|can|could|would)\b|how\s+(?:to|do|does|did|should|can|could|would)\b|"
+    r"why\s+(?:do|does|did|should)\b|tips\s+(?:for|on|to)\b|advice\s+(?:for|on)\b|"
+    r"best\s+ways?\s+to\b|differences?\s+between\b|"
+    r"steps\s+to\b|guide\s+to\b|recipe\s+for\b|solutions?\s+for\b|ways\s+to\b|treatments?\s+for\b)",
     re.I,
 )
 
@@ -352,13 +355,56 @@ def content_keywords(text: str) -> list[str]:
     return out
 
 
+ENCYCLOPEDIA_DOMAINS = {"wikipedia.org", "britannica.com", "wikidata.org"}
+PAPER_DOMAINS = {"arxiv.org", "nature.com", "science.org"}
+
+
+def _source_rank_key(ev: dict) -> tuple:
+    """Rank Verified encyclopedias FIRST, then general trusted sources,
+    then academic paper repos, then Unverified fallback."""
+    dom = ev["domain"]
+    if not ev["verified"]:
+        tier = 3
+    elif dom in ENCYCLOPEDIA_DOMAINS:
+        tier = 0
+    elif dom in PAPER_DOMAINS:
+        tier = 2
+    else:
+        tier = 1
+    return (tier, -ev["trust"], dom)
+
+
+KEYWORD_EQUIVS: dict[str, tuple[str, ...]] = {
+    "dead": ("died", "death", "deceased", "suicide", "killed"),
+    "died": ("dead", "death", "deceased"),
+    "death": ("dead", "died", "deceased"),
+    "alive": ("living", "lives"),
+    "born": ("birth", "birthplace"),
+    "birth": ("born", "birthplace"),
+    "birthplace": ("born", "birth"),
+    "wrote": ("author", "written", "writer"),
+    "author": ("wrote", "written", "writer"),
+    "directed": ("director", "directs"),
+    "director": ("directed", "directs"),
+    "invented": ("inventor", "invention"),
+    "discovered": ("discoverer", "discovery"),
+}
+
+
 def keyword_in_text(kw: str, haystack: str) -> bool:
-    """Check if kw (or simple singular stem like palicos -> palico) appears in haystack."""
+    """Check if kw (or simple morphological stem / common factual synonym) appears in haystack."""
     if re.search(r"\b" + re.escape(kw), haystack):
         return True
-    if len(kw) >= 5 and kw.endswith("s"):
-        stem = kw[:-1]
-        if re.search(r"\b" + re.escape(stem), haystack):
+    if len(kw) >= 5:
+        for suf in ("ies", "es", "ed", "ing", "s"):
+            if kw.endswith(suf) and len(kw) - len(suf) >= 3:
+                stem = kw[:-len(suf)]
+                if suf == "ies":
+                    stem = stem + "y"
+                if re.search(r"\b" + re.escape(stem), haystack):
+                    return True
+    for alt in KEYWORD_EQUIVS.get(kw, ()):
+        if re.search(r"\b" + re.escape(alt), haystack):
             return True
     return False
 
@@ -369,16 +415,19 @@ def is_relevant_excerpt(query: str, title: str, text: str) -> bool:
     kws = content_keywords(query)
     if not kws:
         return True
-    haystack = f"{title} {text}".lower()
+    title_l = (title or "").lower()
+    haystack = f"{title_l} {(text or '').lower()}"
     anchor_kws = sorted(kws, key=len, reverse=True)[:2]
     if not any(keyword_in_text(kw, haystack) for kw in anchor_kws):
         return False
     hits = sum(1 for kw in kws if keyword_in_text(kw, haystack))
     if len(kws) == 1:
         return hits >= 1
-    if len(kws) == 2:
-        return hits >= 2
-    return hits >= max(2, (len(kws) + 1) // 2)
+    if hits >= (2 if len(kws) == 2 else max(2, (len(kws) + 1) // 2)):
+        return True
+    # Allow a dedicated article whose title directly matches a primary subject anchor
+    # (e.g., Wikipedia "Adolf Hitler" or "Palico Lore" for a multi-concept question).
+    return any(keyword_in_text(kw, title_l) for kw in anchor_kws) and len(text or "") >= 40
 
 
 def clean_keyword_query(claim: str) -> str:
@@ -653,7 +702,7 @@ def gather_crossref_evidence(query: str, trusted: dict[str, int]) -> list[dict]:
     return evidence
 
 
-def gather_multi_source_evidence(claim: str, sub_queries: list[str], trusted: dict[str, int]) -> list[dict]:
+def gather_multi_source_evidence(claim: str, sub_queries: list[str], trusted: dict[str, int], main_subject: str = "") -> list[dict]:
     """Gather 3-5 distinct domains across all sub-queries:
     Verified sources FIRST, then safe plain-text Unverified fallback ONLY if
     fewer than MIN_DOMAINS verified domains were found."""
@@ -661,7 +710,7 @@ def gather_multi_source_evidence(claim: str, sub_queries: list[str], trusted: di
     by_domain_ver: dict[str, dict] = {}
     by_domain_unv: dict[str, dict] = {}
 
-    def add_items(items: list[dict]):
+    def add_items(items: list[dict], prefer_overwrite: bool = False):
         for ev in items:
             sq = ev.get("sub_query") or claim
             title = ev.get("title", "")
@@ -670,15 +719,18 @@ def gather_multi_source_evidence(claim: str, sub_queries: list[str], trusted: di
                 continue
             dom = ev["domain"]
             if ev["verified"]:
-                if dom not in by_domain_ver or ev["trust"] > by_domain_ver[dom]["trust"]:
+                if prefer_overwrite or dom not in by_domain_ver or ev["trust"] > by_domain_ver[dom]["trust"]:
                     by_domain_ver[dom] = ev
             else:
                 if dom not in by_domain_ver and dom not in by_domain_unv:
                     by_domain_unv[dom] = ev
 
     # Pass 1: Verified sources + SearXNG (verified hits kept first; unverified buffered)
+    subj_wiki_fut = None
     with ThreadPoolExecutor(max_workers=6) as pool:
         futs = []
+        if main_subject:
+            subj_wiki_fut = pool.submit(gather_wikipedia_evidence, main_subject, trusted)
         for sq in queries[:3]:
             futs.append(pool.submit(gather_wikipedia_evidence, sq, trusted))
             futs.append(pool.submit(gather_arxiv_evidence, sq, trusted))
@@ -687,6 +739,13 @@ def gather_multi_source_evidence(claim: str, sub_queries: list[str], trusted: di
         for fut in as_completed(futs):
             try:
                 add_items(fut.result())
+            except Exception:
+                pass
+        if subj_wiki_fut is not None:
+            try:
+                # Direct Wikipedia lookup on main_subject takes priority over full-question search
+                # (prevents "Where was Marie Curie born?" matching "Ève Curie" instead of "Marie Curie").
+                add_items(subj_wiki_fut.result(), prefer_overwrite=True)
             except Exception:
                 pass
 
@@ -703,8 +762,8 @@ def gather_multi_source_evidence(claim: str, sub_queries: list[str], trusted: di
                 except Exception:
                     pass
 
-    # Rank Verified FIRST (highest trust -> lowest), then Unverified fallback
-    verified_final = sorted(by_domain_ver.values(), key=lambda e: (-e["trust"], e["domain"]))
+    # Rank Verified encyclopedias FIRST, then trusted general sources, then paper repos, then Unverified
+    verified_final = sorted(by_domain_ver.values(), key=_source_rank_key)
     unverified_final = sorted(by_domain_unv.values(), key=lambda e: e["domain"])
 
     # If multiple sub-queries exist, ensure at least 1 hit per sub-query is represented
@@ -727,8 +786,8 @@ def gather_multi_source_evidence(claim: str, sub_queries: list[str], trusted: di
             selected.append(ev)
             used_domains.add(ev["domain"])
 
-    # Final ordering: Verified first, then Unverified
-    selected.sort(key=lambda e: (not e["verified"], -e["trust"], e["domain"]))
+    # Final ordering: Encyclopedias -> Trusted -> Paper repos -> Unverified
+    selected.sort(key=_source_rank_key)
     return selected[:MAX_DOMAINS]
 
 
@@ -962,8 +1021,7 @@ def evaluate_multi_source(claim: str, thought: str, evidence: list[dict]) -> tup
     )
     user_prompt = (
         f"CLAIM: {claim}\n"
-        + (f"CONTEXT: {thought}\n" if thought else "")
-        + f"\nSOURCES:\n{evidence_text}"
+        f"\nSOURCES:\n{evidence_text}"
     )
 
     try:
@@ -1377,7 +1435,7 @@ def verify_claim(claim: str, stream_mode: bool = False) -> dict:
 
     # Step 2: Gather 3-5 distinct domains across Verified + Safe Unverified fallback
     _emit_event(stream_mode, {"type": "status", "message": f"Searching verified & web sources for: {', '.join(sub_queries)}..."})
-    evidence = gather_multi_source_evidence(claim, sub_queries, trusted)
+    evidence = gather_multi_source_evidence(claim, sub_queries, trusted, main_subject=main_subject)
     # Main-subject filter: if LLM identified a core subject, skip excerpts that don't mention it at all
     if main_subject and evidence:
         subj_kws = content_keywords(main_subject)
@@ -1455,20 +1513,20 @@ def format_sexp(res: dict) -> str:
     return (
         f"(:VERDICT :{v} "
         f":CONSENSUS :{cons} "
-        f":CONFIDENCE {int(res.get('confidence', 0))} "
+        f":CONFIDENCE {int(res.get('confidence', 0) or 0)} "
         f":VERIFIED-BACKED {vb} "
         f":THOUGHT {to_lisp_str(res.get('thought', ''))} "
         f":VALID-FROM {vf} "
         f":VALID-TO {vt} "
         f":SOURCE-DOMAIN {to_lisp_str(res.get('source_domain', ''))} "
         f":SOURCE-URL {to_lisp_str(res.get('source_url', ''))} "
-        f":TRUST-SCORE {int(res.get('trust_score', 0))} "
+        f":TRUST-SCORE {int(res.get('trust_score', 0) or 0)} "
         f":EVIDENCE-QUOTE {to_lisp_str(res.get('evidence_quote', ''))} "
         f":SUMMARY {to_lisp_str(res.get('summary', ''))} "
-        f":VERIFIED-COUNT {int(res.get('verified_count', 0))} "
-        f":UNVERIFIED-COUNT {int(res.get('unverified_count', 0))} "
-        f":AGREEING-COUNT {int(res.get('agreeing_count', 0))} "
-        f":TOTAL-SOURCES {int(res.get('total_sources', 0))} "
+        f":VERIFIED-COUNT {int(res.get('verified_count', 0) or 0)} "
+        f":UNVERIFIED-COUNT {int(res.get('unverified_count', 0) or 0)} "
+        f":AGREEING-COUNT {int(res.get('agreeing_count', 0) or 0)} "
+        f":TOTAL-SOURCES {int(res.get('total_sources', 0) or 0)} "
         f":SOURCES {sources_list})"
     )
 

@@ -47,7 +47,13 @@ OBVIOUS_EXPLAIN_RE = re.compile(
     r"^\s*(?:explain|define|describe|tell\s+me\s+about|what\s+is\s+(?:a|an)\s+|what\s+are\s+|"
     r"what\s+(?:should|can|could|would)\s+|how\s+(?:to|do|does|did|should|can|could|would)\s+|"
     r"why\s+(?:do|does|did|should)\s+|tips\s+(?:for|on|to)\s+|advice\s+(?:for|on)\s+|"
+    r"best\s+ways?\s+to\s+|differences?\s+between\s+|"
     r"steps\s+to\s+|guide\s+to\s+|recipe\s+for\s+|solutions?\s+for\s+|ways\s+to\s+|treatments?\s+for\s+)(.+?)[?!.\s]*$",
+    re.I,
+)
+
+YES_NO_RE = re.compile(
+    r"^\s*(?:is|are|was|were|does|do|did|has|have|had|can)\b",
     re.I,
 )
 
@@ -189,6 +195,8 @@ def main():
     intent = str(res.get("intent") or "FACT").upper()
     if intent not in ("FACT", "EXPLAIN", "VERIFY"):
         intent = "FACT"
+    if intent == "FACT" and YES_NO_RE.match(q):
+        intent = "VERIFY"
     topic = str(res.get("topic") or q).strip()
     main_subj = str(res.get("main_subject") or topic).strip()
     s = clean_term(str(res.get("subject") or main_subj))

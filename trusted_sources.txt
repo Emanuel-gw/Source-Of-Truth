@@ -9,22 +9,22 @@
 # plain-text unverified sources may be used as a low-trust fallback (trust=30).
 # The agent NEVER executes fetched content and NEVER retains memory between calls.
 
+wikipedia.org      93
+britannica.com     92
+wikidata.org       90
 iau.org            95
 nasa.gov           95
-nature.com         95
-science.org        95
 who.int            90
 cdc.gov            90
 nih.gov            90
 nhs.uk             90
 mayoclinic.org     90
-arxiv.org          90
-britannica.com     90
-wikidata.org       85
-wikipedia.org      85
+nature.com         88
+science.org        88
 reuters.com        85
 apnews.com         85
 bbc.com            80
 bbc.co.uk          80
 npr.org            80
+arxiv.org          80
 theguardian.com    75
