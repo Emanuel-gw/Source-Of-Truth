@@ -779,16 +779,17 @@ def _llm_json_call(system_prompt: str, user_prompt: str, schema_name: str, schem
 
 
 def plan_research_queries(claim: str) -> tuple[str, list[str], str]:
-    """Stateless reasoning step: identify the MAIN SUBJECT and split complex
-    questions into 1-3 focused plain-text web search sub-queries.
-    Includes a deterministic lexical sanity guard."""
+    """Stateless reasoning step: identify the MAIN SUBJECT and optionally add
+    1-2 short keyword sub-queries. ALWAYS preserves the user's original question
+    as sub_queries[0] so the planner never replaces what the user asked."""
     system_prompt = (
         "You are a stateless search planner. Read ONLY the user's QUESTION below. "
         "Set 'main_subject' to the 1-3 word core subject/entity the answer MUST be about. "
-        "Output 1 to 3 short, clean web search queries strictly about the user's QUESTION. "
+        "Output 1 to 2 short 2-4 word search keyword phrases (NOT full sentences starting with Was/Did/Is) "
+        "that help look up entities or concepts in the user's QUESTION. "
         "Never invent unrelated topics. Respond ONLY with valid JSON matching the schema."
     )
-    fallback_q = clean_keyword_query(claim) or claim
+    orig_q = clean_search_query(claim) or claim
     claim_kws = content_keywords(claim)
     try:
         res = _llm_json_call(system_prompt, f"QUESTION: {claim}", "research_plan", PLAN_SCHEMA, max_tokens=180)
@@ -798,20 +799,25 @@ def plan_research_queries(claim: str) -> tuple[str, list[str], str]:
         if main_subj and claim_kws:
             if not any(keyword_in_text(kw, main_subj.lower()) for kw in claim_kws):
                 main_subj = ""
-        sqs = [
+        extra = [
             re.sub(r"_+", " ", s).strip()
             for s in (res.get("sub_queries") or [])
             if s and s.strip()
-        ][:3]
-        # Deterministic sanity check: planned sub_queries MUST cover >= 50% of claim keywords!
-        if claim_kws and sqs:
-            joined = " ".join(sqs).lower()
-            matched = sum(1 for kw in claim_kws if keyword_in_text(kw, joined))
-            if matched < max(1, (len(claim_kws) + 1) // 2):
-                return thought, [fallback_q], main_subj
-        return thought, (sqs if sqs else [fallback_q]), main_subj
+        ]
+        # Keep only on-topic supplemental keyword phrases (never replace orig_q!)
+        final_sqs = [orig_q]
+        for sq in extra:
+            if sq.lower() == orig_q.lower():
+                continue
+            if claim_kws and not any(keyword_in_text(kw, sq.lower()) for kw in claim_kws):
+                continue
+            if sq not in final_sqs:
+                final_sqs.append(sq)
+            if len(final_sqs) >= 3:
+                break
+        return thought, final_sqs, main_subj
     except Exception:
-        return "", [fallback_q], ""
+        return "", [orig_q], ""
 
 
 def sanitize_page_body(raw: str) -> str:
