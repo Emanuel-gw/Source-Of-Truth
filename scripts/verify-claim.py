@@ -930,9 +930,9 @@ def evaluate_multi_source(claim: str, thought: str, evidence: list[dict]) -> tup
 
     if is_wh or guide_mode:
         rules_text = (
-            "For EACH source 0..N-1, write a 1-sentence finding and set verdict:\n"
-            "- ANSWERED: this source provides useful facts, steps, or explanations answering the question.\n"
-            "- UNCERTAIN: this source is off-topic or unhelpful.\n"
+            "For EACH source 0..N-1, write a 1-sentence finding stating the concrete fact/number from that source, and set verdict:\n"
+            "- ANSWERED: this source states the actual answer (number, name, date, or fact).\n"
+            "- UNCERTAIN: this source is off-topic or does not state the answer.\n"
         )
     else:
         rules_text = (
@@ -946,11 +946,9 @@ def evaluate_multi_source(claim: str, thought: str, evidence: list[dict]) -> tup
 
     summary_instr = (
         "Write a detailed, practical, step-by-step guide or explanation in summary (500-1100 chars) using "
-        "numbered steps or clear sections (e.g., Ingredients + 1) Mix 2) Knead 3) Rise 4) Bake, or Causes + Solutions) "
-        "grounded in the fetched sources. Set valid_from and valid_to to null. "
-        "(For health topics, note it is general info, not medical advice.)"
+        "numbered steps or clear sections grounded in the fetched sources. Set valid_from and valid_to to null."
         if guide_mode
-        else "Synthesize all relevant sources together in summary (1-2 clear sentences)."
+        else "In summary, state the direct concrete answer to the CLAIM (the exact number, name, date, or fact from the sources) in 1-2 clear sentences. NEVER copy these instructions or write meta-phrases like 'this source provides useful facts'."
     )
 
     system_prompt = (
