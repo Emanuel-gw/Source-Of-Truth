@@ -101,9 +101,23 @@ derived facts, the minimum trust of its premises (weakest-link principle)."
        (equal (justification-valid-to j1) (justification-valid-to j2))))
 
 (defun index-justification-assumptions (derived-triple just)
-  "Register JUST's :UNLESS assumptions in *ASSUMPTIONS-BY-TRIPLE* for O(1) lookup."
+  "Register JUST's :UNLESS assumptions in *ASSUMPTIONS-BY-TRIPLE* and
+:DERIVED premises in *DERIVED-BY-PREMISE* for O(1) lookup."
   (dolist (assump (justification-assumptions just))
-    (pushnew derived-triple (gethash assump *assumptions-by-triple*) :test #'equal)))
+    (pushnew derived-triple (gethash assump *assumptions-by-triple*) :test #'equal))
+  (when (eq (justification-kind just) :derived)
+    (dolist (prem (justification-premises just))
+      (pushnew derived-triple (gethash prem *derived-by-premise*) :test #'equal))))
+
+(defun unindex-belief-dependents (triple)
+  "Remove TRIPLE from reverse TMS tables when it is retracted."
+  (remhash triple *derived-by-premise*)
+  (maphash (lambda (k deps)
+             (let ((rem (remove triple deps :test #'equal)))
+               (if rem
+                   (setf (gethash k *assumptions-by-triple*) rem)
+                   (remhash k *assumptions-by-triple*))))
+           *assumptions-by-triple*))
 
 (defun add-justification (triple just)
   "Attach JUST to TRIPLE's belief in *STORE* (creating the belief if needed).
@@ -131,8 +145,8 @@ Returns (values newly-believed-p justification-added-p)."
 
 (defun cascade-retract-queue (initial-triples)
   "Given triples just removed from *STORE*, cascade retraction to every
-derived belief whose premises depended on them. Runs inside one atomic LMDB
-transaction when backed by LMDB."
+derived belief whose premises depended on them. Uses O(1) *DERIVED-BY-PREMISE*
+on LMDB so retracting a fact on an 882M-fact database never full-scans!"
   (let ((store (ensure-store))
         (queue (copy-list initial-triples))
         (retracted (copy-list initial-triples)))
@@ -141,25 +155,47 @@ transaction when backed by LMDB."
         (let ((gone (pop queue))
               (updated '())
               (newly-empty '()))
-          (store-map-beliefs
-           (lambda (triple belief-obj)
-             (let* ((old-justs (belief-justifications belief-obj))
-                    (remaining
-                      (remove-if
-                       (lambda (j)
-                         (and (eq (justification-kind j) :derived)
-                              (member gone (justification-premises j) :test #'equal)))
-                       old-justs)))
-               (when (< (length remaining) (length old-justs))
-                 (setf (belief-justifications belief-obj) remaining)
-                 (if (null remaining)
-                     (push triple newly-empty)
-                     (push (cons triple belief-obj) updated)))))
-           store)
+          (unindex-belief-dependents gone)
+          (if (lmdb-store-p store)
+              ;; O(1) reverse-index lookup on LMDB (never scan 882M base beliefs!)
+              (let ((cands (gethash gone *derived-by-premise*)))
+                (remhash gone *derived-by-premise*)
+                (dolist (triple cands)
+                  (let ((belief-obj (store-get-belief triple store)))
+                    (when belief-obj
+                      (let* ((old-justs (belief-justifications belief-obj))
+                             (remaining
+                               (remove-if
+                                (lambda (j)
+                                  (and (eq (justification-kind j) :derived)
+                                       (member gone (justification-premises j) :test #'equal)))
+                                old-justs)))
+                        (when (< (length remaining) (length old-justs))
+                          (setf (belief-justifications belief-obj) remaining)
+                          (if (null remaining)
+                              (push triple newly-empty)
+                              (push (cons triple belief-obj) updated))))))))
+              ;; Small in-memory store: scan hash table directly
+              (store-map-beliefs
+               (lambda (triple belief-obj)
+                 (let* ((old-justs (belief-justifications belief-obj))
+                        (remaining
+                          (remove-if
+                           (lambda (j)
+                             (and (eq (justification-kind j) :derived)
+                                  (member gone (justification-premises j) :test #'equal)))
+                           old-justs)))
+                   (when (< (length remaining) (length old-justs))
+                     (setf (belief-justifications belief-obj) remaining)
+                     (if (null remaining)
+                         (push triple newly-empty)
+                         (push (cons triple belief-obj) updated)))))
+               store))
           (dolist (pair updated)
             (store-put-belief (car pair) (cdr pair) store))
           (dolist (dead newly-empty)
             (store-delete-belief dead store)
+            (unindex-belief-dependents dead)
             (push dead retracted)
             (push dead queue)))))
     (nreverse retracted)))

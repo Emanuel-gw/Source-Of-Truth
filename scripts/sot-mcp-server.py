@@ -141,16 +141,20 @@ TOOLS = [
 class SotWorker:
     def __init__(self, db_path: str):
         self.db_path = db_path
+        env = os.environ.copy()
+        env["SOT_ROOT_DIR"] = ROOT_DIR
+        env["SOT_WORKER_DB"] = db_path
         self.proc = subprocess.Popen(
             [
                 "sbcl", "--noinform", "--disable-debugger",
                 "--eval", "(require :asdf)",
-                "--eval", f'(asdf:load-asd (truename "{ROOT_DIR}/source-of-truth.asd"))',
+                "--eval", '(asdf:load-asd (truename (merge-pathnames "source-of-truth.asd" (uiop:ensure-directory-pathname (uiop:getenv "SOT_ROOT_DIR")))))',
                 "--eval", "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))",
-                "--eval", f'(sot:worker-loop :kb-path "{db_path}")',
+                "--eval", '(sot:worker-loop :kb-path (uiop:getenv "SOT_WORKER_DB") :allow-eval nil)',
                 "--eval", "(sb-ext:exit)",
             ],
             cwd=ROOT_DIR,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
@@ -166,7 +170,7 @@ class SotWorker:
                 break
 
     def run(self, cmd: str) -> str:
-        clean_cmd = cmd.replace("\n", " ").strip()
+        clean_cmd = cmd.replace("\n", " ").replace("\r", " ").strip()
         self.proc.stdin.write(clean_cmd + "\n")
         self.proc.stdin.flush()
         lines = []
@@ -187,6 +191,10 @@ class SotWorker:
                 self.proc.wait(timeout=5)
             except Exception:
                 self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    self.proc.kill()
 
 
 def dispatch_tool(worker: SotWorker, name: str, args: dict) -> str:
@@ -205,7 +213,8 @@ def dispatch_tool(worker: SotWorker, name: str, args: dict) -> str:
     if name == "sot_inspect":
         return worker.run(f"inspect {args['entity']}")
     if name == "sot_tell":
-        parts = ["tell", args["fact"], "source", args.get("source", "llm")]
+        src = str(args.get("source") or "llm").strip() or "llm"
+        parts = ["tell", str(args["fact"]), "source", src]
         if args.get("from_year") is not None:
             parts += ["from", str(int(args["from_year"]))]
         if args.get("to_year") is not None:
@@ -218,8 +227,13 @@ def dispatch_tool(worker: SotWorker, name: str, args: dict) -> str:
     if name == "sot_status":
         return worker.run("status")
     if name == "sot_verify":
+        claim = str(args["claim"]).strip()
+        if not args.get("apply"):
+            # Strip any accidental trailing apply/save when apply=False
+            while claim.lower().rstrip(".").endswith((" apply", " save")):
+                claim = claim.rsplit(None, 1)[0].strip()
         suffix = " apply" if args.get("apply") else ""
-        return worker.run(f"verify {args['claim']}{suffix}")
+        return worker.run(f"verify {claim}{suffix}")
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -240,10 +254,14 @@ def main():
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(msg, dict):
+                continue
 
             req_id = msg.get("id")
             method = msg.get("method")
-            params = msg.get("params") or {}
+            params = msg.get("params")
+            if not isinstance(params, dict):
+                params = {}
 
             if method == "initialize":
                 send_json({

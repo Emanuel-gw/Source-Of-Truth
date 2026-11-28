@@ -172,7 +172,10 @@ so scripts/extract-wikidata-hex.py and SBCL agree bit-for-bit.")
     (declare (type (unsigned-byte 64) acc))
     (loop for i fixnum from start below end do
       (let* ((code (char-code (char line i)))
-             (nib (if (<= code 57) (- code 48) (- code 55))))
+             (nib (cond
+                    ((<= code 57) (- code 48))      ; '0'-'9'
+                    ((<= code 70) (- code 55))      ; 'A'-'F'
+                    (t            (- code 87)))))   ; 'a'-'f'
         (declare (type (unsigned-byte 64) nib))
         (setf acc (logior (logand #xFFFFFFFFFFFFFFFF (ash acc 4)) nib))))
     acc))

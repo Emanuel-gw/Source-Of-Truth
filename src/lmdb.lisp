@@ -178,17 +178,24 @@
         (sb-ext:octets-to-string buf :external-format :utf-8))))
 
 (defun lmdb-open-env (dir &key (map-size (* 1024 1024 1024)) (max-dbs 8) (nosync nil))
-  "Open or create an LMDB environment at directory DIR."
+  "Open or create an LMDB environment at directory DIR.
+Always closes the native MDB_env handle if setup/open fails."
   (ensure-lmdb-loaded)
   (let ((dir-str (namestring (uiop:ensure-directory-pathname dir)))
         (flags (if nosync +mdb-nosync+ 0)))
     (ensure-directories-exist dir-str)
     (multiple-value-bind (rc env) (%mdb-env-create)
       (lmdb-check rc "mdb_env_create")
-      (lmdb-check (%mdb-env-set-mapsize env map-size) "mdb_env_set_mapsize")
-      (lmdb-check (%mdb-env-set-maxdbs env max-dbs) "mdb_env_set_maxdbs")
-      (lmdb-check (%mdb-env-open env dir-str flags #o755) "mdb_env_open")
-      env)))
+      (let ((ok nil))
+        (unwind-protect
+             (progn
+               (lmdb-check (%mdb-env-set-mapsize env map-size) "mdb_env_set_mapsize")
+               (lmdb-check (%mdb-env-set-maxdbs env max-dbs) "mdb_env_set_maxdbs")
+               (lmdb-check (%mdb-env-open env dir-str flags #o755) "mdb_env_open")
+               (setf ok t)
+               env)
+          (unless ok
+            (%mdb-env-close env)))))))
 
 (defun lmdb-sync-env (env)
   "Flush all buffered LMDB writes to disk (used after MDB_NOSYNC bulk loads)."
@@ -337,6 +344,32 @@ Pass FLAGS = +MDB-APPEND+ when inserting keys in strictly ascending order."
           ((= rc +mdb-notfound+) nil)
           (t (lmdb-check rc "mdb_del")))))))
 
+(defun lmdb-prefix-exists-p (txn dbi prefix-bytes)
+  "O(log N) existence check: return T if any key in DBI starts with PREFIX-BYTES."
+  (multiple-value-bind (rc cursor) (%mdb-cursor-open txn dbi)
+    (lmdb-check rc "mdb_cursor_open")
+    (unwind-protect
+         (sb-sys:with-pinned-objects (prefix-bytes)
+           (sb-alien:with-alien ((k mdb-val)
+                                 (v mdb-val))
+             (let ((seek-rc
+                     (if (zerop (length prefix-bytes))
+                         (%mdb-cursor-get cursor (sb-alien:addr k) (sb-alien:addr v)
+                                          +mdb-first+)
+                         (progn
+                           (setf (sb-alien:slot k 'mv-size) (length prefix-bytes)
+                                 (sb-alien:slot k 'mv-data) (sb-sys:vector-sap prefix-bytes))
+                           (%mdb-cursor-get cursor (sb-alien:addr k) (sb-alien:addr v)
+                                            +mdb-set-range+)))))
+               (cond
+                 ((= seek-rc +mdb-success+)
+                  (sap-starts-with-p (sb-alien:slot k 'mv-data)
+                                     (sb-alien:slot k 'mv-size)
+                                     prefix-bytes))
+                 ((= seek-rc +mdb-notfound+) nil)
+                 (t (lmdb-check seek-rc "mdb_cursor_get") nil)))))
+      (%mdb-cursor-close cursor))))
+
 (defun lmdb-map-prefix-bytes (txn dbi prefix-bytes fn)
   "Call (FN key-bytes val-bytes) for every entry in DBI whose binary key
 starts with PREFIX-BYTES (or all entries if PREFIX-BYTES has length 0)."
@@ -359,6 +392,7 @@ starts with PREFIX-BYTES (or all entries if PREFIX-BYTES has length 0)."
                  (let ((ksize (sb-alien:slot k 'mv-size))
                        (ksap  (sb-alien:slot k 'mv-data)))
                    (unless (sap-starts-with-p ksap ksize prefix-bytes)
+                     (setf seek-rc +mdb-notfound+)
                      (return))
                    (funcall fn
                             (sap->octets ksap ksize)
@@ -366,7 +400,9 @@ starts with PREFIX-BYTES (or all entries if PREFIX-BYTES has length 0)."
                                          (sb-alien:slot v 'mv-size))))
                  (setf seek-rc
                        (%mdb-cursor-get cursor (sb-alien:addr k) (sb-alien:addr v)
-                                        +mdb-next+))))))
+                                        +mdb-next+)))
+               (unless (= seek-rc +mdb-notfound+)
+                 (lmdb-check seek-rc "mdb_cursor_get")))))
       (%mdb-cursor-close cursor))))
 
 (defun lmdb-map-prefix (txn dbi prefix-str fn)
@@ -393,6 +429,7 @@ Uses LMDB's O(log N) B+tree MDB_SET_RANGE seek + sequential MDB_NEXT scan."
                    (let ((ksize (sb-alien:slot k 'mv-size))
                          (ksap  (sb-alien:slot k 'mv-data)))
                      (unless (sap-starts-with-p ksap ksize pbytes)
+                       (setf seek-rc +mdb-notfound+)
                        (return))
                      (funcall fn
                               (sap->string ksap ksize)
@@ -400,5 +437,7 @@ Uses LMDB's O(log N) B+tree MDB_SET_RANGE seek + sequential MDB_NEXT scan."
                                            (sb-alien:slot v 'mv-size))))
                    (setf seek-rc
                          (%mdb-cursor-get cursor (sb-alien:addr k) (sb-alien:addr v)
-                                          +mdb-next+))))))
+                                          +mdb-next+)))
+                 (unless (= seek-rc +mdb-notfound+)
+                   (lmdb-check seek-rc "mdb_cursor_get")))))
         (%mdb-cursor-close cursor)))))

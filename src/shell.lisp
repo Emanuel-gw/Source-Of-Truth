@@ -94,23 +94,29 @@ Returns (values triple-str source from-int to-int)."
 
 (defun print-shell-ask-result (result)
   "Pretty-print ASK output in the interactive shell, automatically hydrating
-and caching any missing Wikidata Q<N>/P<N> labels on demand."
+and caching any missing Wikidata Q<N>/P<N> labels on demand (capped to avoid E2BIG)."
   (cond
     ((or (eq result t) (null result))
      (format t "~&~S~%" result))
     ((and (listp result) (not (consp (first result))))
-     (hydrate-wikidata-labels result)
-     (dolist (item result)
-       (format t "~&  - ~A~%" (entity-display-name item))))
+     (let ((shown (subseq result 0 (min (length result) 50))))
+       (hydrate-wikidata-labels shown)
+       (dolist (item shown)
+         (format t "~&  - ~A~%" (entity-display-name item)))
+       (when (> (length result) 50)
+         (format t "~&  ... (+~D more)~%" (- (length result) 50)))))
     (t
-     (hydrate-wikidata-labels (loop for b in result append (mapcar #'cdr b)))
-     (dolist (bindings result)
-       (format t "~&  - ~{~A~^, ~}~%"
-               (mapcar (lambda (pair)
-                         (format nil "~A = ~A"
-                                 (car pair)
-                                 (entity-display-name (cdr pair))))
-                       bindings))))))
+     (let ((shown (subseq result 0 (min (length result) 50))))
+       (hydrate-wikidata-labels (loop for b in shown append (mapcar #'cdr b)))
+       (dolist (bindings shown)
+         (format t "~&  - ~{~A~^, ~}~%"
+                 (mapcar (lambda (pair)
+                           (format nil "~A = ~A"
+                                   (car pair)
+                                   (entity-display-name (cdr pair))))
+                         bindings)))
+       (when (> (length result) 50)
+         (format t "~&  ... (+~D more)~%" (- (length result) 50)))))))
 
 (defun print-shell-find (label-str)
   "Pretty-print FIND results with auto-hydrated entity and type labels."
@@ -150,19 +156,38 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand."
               (dolist (f shown)
                 (format t "    ~A~%" (format-triple-human f)))))))))
 
-(defun handle-shell-command (line)
-  "Execute one line from the interactive shell. Returns :QUIT to exit."
+(defparameter *shell-write-commands*
+  '("tell" "assign" "forget" "note" "ingest" "forget-note"
+    "rule" "except" "forbid" "learn" "resolve" "save" "load")
+  "Commands blocked when HANDLE-SHELL-COMMAND runs with :READ-ONLY T.")
+
+(defun handle-shell-command (line &key (allow-eval t) (read-only nil))
+  "Execute one line from the interactive shell. Returns :QUIT to exit.
+When :ALLOW-EVAL NIL, raw Lisp expressions starting with '(' are rejected.
+When :READ-ONLY T, all mutating verbs and :APPLY/:SAVE flags are rejected."
   (let ((*package* *sot-package*)
         (trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) line)))
     (when (zerop (length trimmed))
       (return-from handle-shell-command nil))
-    ;; Allow raw Lisp expressions when the user starts with '('
+    ;; Allow raw Lisp expressions ONLY when :ALLOW-EVAL T
     (when (char= (char trimmed 0) #\()
-      (let ((result (eval (read-from-string trimmed))))
+      (unless allow-eval
+        (format t "~&[Forbidden] Raw Lisp evaluation is disabled in this mode.~%")
+        (return-from handle-shell-command nil))
+      (let* ((*read-eval* nil)
+             (result (eval (read-from-string trimmed))))
         (format t "~&=> ~S~%" result)
         (return-from handle-shell-command nil)))
     (multiple-value-bind (cmd rest)
         (split-first-word trimmed)
+      (when (and read-only
+                 (or (member cmd *shell-write-commands* :test #'string-equal)
+                     (and (string-equal cmd "trust")
+                          (multiple-value-bind (_s score-str) (split-first-word rest)
+                            (declare (ignore _s))
+                            (plusp (length score-str))))))
+        (format t "~&[Forbidden] Write command ~S is disabled in read-only mode.~%" cmd)
+        (return-from handle-shell-command nil))
       (cond
         ((or (string-equal cmd "quit") (string-equal cmd "exit"))
          :quit)
@@ -176,10 +201,14 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand."
          (if (zerop (length rest))
              (format t "~&Usage: ~A <anything> [save]~%" cmd)
              (let* ((toks (tokenize-string rest))
-                    (save-p (and toks (string-equal (car (last toks)) "SAVE")))
-                    (topic (if save-p
+                    (wants-save (and toks (string-equal (car (last toks)) "SAVE")))
+                    (save-p (and wants-save (not read-only)))
+                    (topic (if wants-save
                                (format nil "~{~A~^ ~}" (butlast toks))
                                rest)))
+               (when (and wants-save read-only)
+                 (format t "~&[Forbidden] 'save' is disabled in read-only mode.~%")
+                 (return-from handle-shell-command nil))
                (define topic :save save-p :stream t))))
         ((string-equal cmd "lookup")
          (if (zerop (length rest))
@@ -248,12 +277,15 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand."
                (format t "Usage: ~A <claim or question> [apply|save]~%" cmd))
              (let* ((toks (tokenize-string rest))
                     (last-tok (car (last toks)))
-                    (apply-p (and toks (or (string-equal last-tok "APPLY")
-                                           (string-equal last-tok "SAVE"))))
-                    (claim (if apply-p
+                    (wants-apply (and toks (or (string-equal last-tok "APPLY")
+                                               (string-equal last-tok "SAVE"))))
+                    (claim (if wants-apply
                                (format nil "~{~A~^ ~}" (butlast toks))
                                rest)))
-               (verify claim :apply apply-p :stream t))))
+               (when (and wants-apply read-only)
+                 (format t "~&[Forbidden] 'apply'/'save' is disabled in read-only mode.~%")
+                 (return-from handle-shell-command nil))
+               (verify claim :apply wants-apply :stream t))))
         ((string-equal cmd "tell")
          (multiple-value-bind (triple-str src vf vt) (parse-shell-tell-args rest)
            (multiple-value-bind (triple derived new-conflicts)
@@ -393,10 +425,24 @@ Optionally opens an LMDB database at KB-PATH first."
     (format t "~&Goodbye!~%"))
   t)
 
-(defun worker-loop (&key (kb-path nil))
-  "Machine-readable persistent REPL loop for the MCP server.
-Reads one command line at a time, executes it via HANDLE-SHELL-COMMAND,
-captures all output, and terminates each response with <<<SOT_END>>>."
+(defun sanitize-worker-output (text)
+  "Prevent any literal <<<SOT_END>>> sentinel inside data from desyncing IPC."
+  (let ((needle "<<<SOT_END>>>"))
+    (if (search needle text)
+        (with-output-to-string (out)
+          (loop with start = 0
+                for pos = (search needle text :start2 start)
+                while pos do
+                  (write-string text out :start start :end pos)
+                  (write-string "<SOT_END>" out)
+                  (setf start (+ pos (length needle)))
+                finally (write-string text out :start start)))
+        text)))
+
+(defun worker-loop (&key (kb-path nil) (allow-eval nil) (read-only nil))
+  "Machine-readable persistent REPL loop for the HTTP & MCP servers.
+Defaults to :ALLOW-EVAL NIL. Pass :READ-ONLY T for the public HTTP server so
+write verbs and :APPLY/:SAVE are enforced inside Common Lisp itself."
   (when kb-path
     (open-kb kb-path))
   (format t "<<<SOT_READY>>>~%")
@@ -410,14 +456,18 @@ captures all output, and terminates each response with <<<SOT_END>>>."
                   (output
                    (with-output-to-string (*standard-output*)
                      (handler-case
-                         (when (eq (handle-shell-command line) :quit)
+                         (when (eq (handle-shell-command line
+                                                         :allow-eval allow-eval
+                                                         :read-only read-only)
+                                   :quit)
                            (setf quit-p t))
                        (error (e)
                          (format t "[Error] ~A~%" e))))))
-             (when (plusp (length output))
-               (write-string output)
-               (unless (char= (char output (1- (length output))) #\Newline)
-                 (terpri)))
+             (let ((safe-out (sanitize-worker-output output)))
+               (when (plusp (length safe-out))
+                 (write-string safe-out)
+                 (unless (char= (char safe-out (1- (length safe-out))) #\Newline)
+                   (terpri))))
              (format t "<<<SOT_END>>>~%")
              (finish-output)
              (when quit-p

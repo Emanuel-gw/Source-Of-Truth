@@ -34,6 +34,7 @@ Usage:
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
 import html
 import ipaddress
 import json
@@ -153,9 +154,33 @@ def load_trusted_sources(path: str = TRUSTED_FILE) -> dict[str, int]:
     return sources
 
 
+NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+
+VALID_VERDICTS = {"TRUE", "FALSE", "CHANGED", "ANSWERED", "UNCERTAIN"}
+VALID_CONSENSUS = {
+    "AGREED", "MAJORITY", "CONFLICTED", "SINGLE_SOURCE",
+    "NO_CONSENSUS", "LLM_SYNTHESIS", "LLM_ONLY",
+}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects to prevent SSRF redirect bypasses to loopback/RFC1918."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked: {newurl}", headers, fp)
+
+
+_SAFE_OPENER = urllib.request.build_opener(
+    urllib.request.HTTPHandler(),
+    urllib.request.HTTPSHandler(),
+    _NoRedirectHandler(),
+)
+
+
 def extract_domain(url: str) -> str:
-    """Return normalized host without leading www."""
-    host = urllib.parse.urlparse(url).netloc.lower().split(":")[0]
+    """Return normalized hostname without leading www. Uses parsed.hostname so
+    userinfo (https://nasa.gov:x@attacker.example) can NEVER spoof a domain."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
     if host.startswith("www."):
         host = host[4:]
     return host
@@ -163,29 +188,54 @@ def extract_domain(url: str) -> str:
 
 def domain_trust(url: str, trusted: dict[str, int]) -> tuple[str | None, int]:
     """Return (matched_domain, trust_score) if URL belongs to a trusted domain."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.username or parsed.password:
+        return None, 0
     host = extract_domain(url)
+    if not host:
+        return None, 0
     for dom, score in trusted.items():
         if host == dom or host.endswith("." + dom):
             return dom, score
     return None, 0
 
 
+def _is_global_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Strict public-IP check unwrapping IPv4-mapped IPv6 and rejecting NAT64/private."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in NAT64_NET:
+            return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
 def is_safe_public_url(url: str) -> bool:
-    """SSRF & scheme guard: allow only http(s) URLs resolving to global public IPs."""
+    """SSRF & scheme guard: allow only http(s) URLs with no userinfo resolving
+    strictly to globally routable public IPs."""
     try:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https"):
             return False
-        host = parsed.hostname
+        if parsed.username or parsed.password:
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
         if not host or host in ("localhost",):
             return False
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
         if not infos:
             return False
         for info in infos:
-            ip_str = info[4][0]
-            ip = ipaddress.ip_address(ip_str)
-            if not ip.is_global:
+            ip = ipaddress.ip_address(info[4][0])
+            if not _is_global_public_ip(ip):
                 return False
         return True
     except Exception:
@@ -204,14 +254,15 @@ def sanitize_plain_text(raw: str) -> str:
 
 
 def safe_http_get(url: str, accept: str = "text/plain,text/html,application/xml,application/json", timeout: int = 8) -> str:
-    """Safe plain-text-only HTTP GET with SSRF guard, Content-Type check, and byte cap."""
+    """Safe plain-text-only HTTP GET with SSRF guard, blocked redirects,
+    Content-Type check, and byte cap."""
     if not is_safe_public_url(url):
         return ""
     try:
         req = urllib.request.Request(
             url, headers={"User-Agent": USER_AGENT, "Accept": accept}
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _SAFE_OPENER.open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower().split(";")[0].strip()
             if ctype and not any(ctype == allowed for allowed in ALLOWED_CONTENT_TYPES):
                 return ""
@@ -312,9 +363,16 @@ def gather_searxng_evidence(query: str, trusted: dict[str, int]) -> list[dict]:
     except Exception:
         return []
 
+    if not isinstance(data, dict):
+        return []
+    results = data.get("results") or []
+    if not isinstance(results, list):
+        return []
     evidence = []
     seen: set[str] = set()
-    for item in data.get("results", [])[:15]:
+    for item in results[:15]:
+        if not isinstance(item, dict):
+            continue
         res_url = (item.get("url") or "").strip()
         if not res_url or not is_safe_public_url(res_url):
             continue
@@ -487,7 +545,7 @@ def gather_trusted_news_evidence(query: str, trusted: dict[str, int]) -> list[di
     domains = [d for d in trusted if d not in exclude]
     if not domains:
         return []
-    chunks = [domains[i:i + 6] for i in range(0, min(len(domains), 12), 6)]
+    chunks = [domains[i:i + 6] for i in range(0, len(domains), 6)]
     results = []
     for chunk in chunks:
         site_filter = " OR ".join(f"site:{d}" for d in chunk)
@@ -537,15 +595,9 @@ def gather_crossref_evidence(query: str, trusted: dict[str, int]) -> list[dict]:
         if dom:
             verified = True
         else:
-            pub = (item.get("publisher") or "").lower()
-            if "nature" in pub and "nature.com" in trusted:
-                dom, score, verified = "nature.com", trusted["nature.com"], True
-            elif "american association for the advancement of science" in pub and "science.org" in trusted:
-                dom, score, verified = "science.org", trusted["science.org"], True
-            else:
-                dom = extract_domain(url) or "doi.org"
-                score = UNVERIFIED_TRUST
-                verified = False
+            dom = extract_domain(url) or "doi.org"
+            score = UNVERIFIED_TRUST
+            verified = False
         evidence.append({
             "domain": dom,
             "verified": verified,
@@ -650,27 +702,37 @@ def llm_healthy() -> bool:
 
 
 def ensure_llm_server() -> subprocess.Popen | None:
-    """Start local llama-server on demand if not already running."""
+    """Start local llama-server on demand with flock serialization and proper FD cleanup."""
     if llm_healthy():
         return None
     start_script = os.path.join(ROOT_DIR, "runner", "start-runner.sh")
     if not os.path.exists(start_script):
         raise RuntimeError(f"Runner script not found: {start_script}")
+    lock_path = os.path.join(ROOT_DIR, "runner", ".llama-server.lock")
     log_path = os.path.join(ROOT_DIR, "runner", "llama-server.log")
-    log_f = open(log_path, "ab")
-    proc = subprocess.Popen(
-        ["bash", start_script],
-        stdout=log_f,
-        stderr=log_f,
-        start_new_session=True,
-    )
-    for _ in range(90):
+    with open(lock_path, "w", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
         if llm_healthy():
-            return proc
-        if proc.poll() is not None:
-            raise RuntimeError(f"llama-server exited early; check {log_path}")
-        time.sleep(0.5)
-    raise RuntimeError(f"Timed out waiting for llama-server on {LLM_BASE}")
+            return None
+        with open(log_path, "ab") as log_f:
+            proc = subprocess.Popen(
+                ["bash", start_script],
+                stdout=log_f,
+                stderr=log_f,
+                start_new_session=True,
+            )
+        for _ in range(90):
+            if llm_healthy():
+                return proc
+            if proc.poll() is not None:
+                raise RuntimeError(f"llama-server exited early; check {log_path}")
+            time.sleep(0.5)
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        raise RuntimeError(f"Timed out waiting for llama-server on {LLM_BASE}")
 
 
 def _llm_json_call(system_prompt: str, user_prompt: str, schema_name: str, schema: dict, max_tokens: int = 512) -> dict:
@@ -772,13 +834,24 @@ def evaluate_multi_source(claim: str, thought: str, evidence: list[dict]) -> tup
         + f"\nSOURCES:\n{evidence_text}"
     )
 
-    raw = _llm_json_call(system_prompt, user_prompt, "multi_source_verdict", schema, max_tokens=640)
+    try:
+        raw = _llm_json_call(system_prompt, user_prompt, "multi_source_verdict", schema, max_tokens=640)
+        if not isinstance(raw, dict):
+            raw = {}
+    except Exception:
+        raw = {}
 
     verdict_by_idx: dict[int, str] = {}
-    entries = raw.get("per_source", [])
+    entries = raw.get("per_source") or []
+    if not isinstance(entries, list):
+        entries = []
     for pos, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
         idx = entry.get("source_index")
-        v = entry.get("verdict", "UNCERTAIN")
+        v = str(entry.get("verdict") or "UNCERTAIN").upper()
+        if v not in VALID_VERDICTS:
+            v = "UNCERTAIN"
         target = idx if (isinstance(idx, int) and 0 <= idx < len(evidence) and idx not in verdict_by_idx) else pos
         if 0 <= target < len(evidence):
             verdict_by_idx[target] = v
@@ -950,10 +1023,10 @@ def compute_consensus(claim: str, thought: str, per_source: list[dict], evidence
             "sources": per_source,
         }
 
-    # If the quote is NOT grounded in any fetched source (e.g. LLM echoed its own Reasoning
-    # or deduced a multi-hop conclusion), attribute honestly to LLM_SYNTHESIS!
-    if grounded_src is None:
-        final_v = synth_v if synth_v != "UNCERTAIN" else (voting[0]["verdict"] if voting else "UNCERTAIN")
+    # If the quote is NOT grounded in any fetched source OR no source cast a non-UNCERTAIN vote,
+    # attribute honestly to LLM_SYNTHESIS!
+    if grounded_src is None or not voting:
+        final_v = synth_v if synth_v in VALID_VERDICTS and synth_v != "UNCERTAIN" else (voting[0]["verdict"] if voting else "UNCERTAIN")
         return {
             "verdict": final_v,
             "consensus": "LLM_SYNTHESIS",
@@ -1048,20 +1121,37 @@ def to_lisp_str(s: str) -> str:
     return f'"{escaped}"'
 
 
+def _safe_int_or_nil(val) -> str:
+    if val is None or isinstance(val, bool):
+        return "NIL"
+    try:
+        return str(int(val))
+    except Exception:
+        return "NIL"
+
+
 def format_sexp(res: dict) -> str:
-    v = res.get("verdict", "UNCERTAIN").upper()
-    cons = res.get("consensus", "NO_CONSENSUS").upper()
-    vf = "NIL" if res.get("valid_from") is None else str(int(res["valid_from"]))
-    vt = "NIL" if res.get("valid_to") is None else str(int(res["valid_to"]))
+    v = str(res.get("verdict") or "UNCERTAIN").upper()
+    if v not in VALID_VERDICTS:
+        v = "UNCERTAIN"
+    cons = str(res.get("consensus") or "NO_CONSENSUS").upper()
+    if cons not in VALID_CONSENSUS:
+        cons = "NO_CONSENSUS"
+    vf = _safe_int_or_nil(res.get("valid_from"))
+    vt = _safe_int_or_nil(res.get("valid_to"))
     vb = "T" if res.get("verified_backed") else "NIL"
     src_sexps = []
-    for s in res.get("sources", []):
-        sv = s.get("verdict", "UNCERTAIN").upper()
+    for s in res.get("sources", []) or []:
+        if not isinstance(s, dict):
+            continue
+        sv = str(s.get("verdict") or "UNCERTAIN").upper()
+        if sv not in VALID_VERDICTS:
+            sv = "UNCERTAIN"
         sver = "T" if s.get("verified") else "NIL"
         src_sexps.append(
             f"(:DOMAIN {to_lisp_str(s.get('domain', ''))} "
             f":VERIFIED {sver} "
-            f":TRUST {int(s.get('trust', 0))} "
+            f":TRUST {int(s.get('trust', 0) or 0)} "
             f":VERDICT :{sv} "
             f":URL {to_lisp_str(s.get('url', ''))})"
         )

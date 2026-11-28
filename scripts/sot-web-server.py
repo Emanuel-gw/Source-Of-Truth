@@ -18,6 +18,8 @@ Usage:
 import argparse
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import threading
@@ -47,21 +49,30 @@ ALLOWED_MODES = {
 
 
 class SotWorker:
-    """Thread-safe persistent SBCL worker keeping LMDB memory-mapped (<1 ms)."""
+    """Thread-safe persistent SBCL worker keeping LMDB memory-mapped (<1 ms).
+    Enforces :read-only t and :allow-eval nil inside Common Lisp itself."""
 
     def __init__(self, db_path: str):
         self.db_path = db_path
         self.lock = threading.Lock()
+        self.proc = None
+        self._start()
+
+    def _start(self):
+        env = os.environ.copy()
+        env["SOT_ROOT_DIR"] = ROOT_DIR
+        env["SOT_WORKER_DB"] = self.db_path
         self.proc = subprocess.Popen(
             [
                 "sbcl", "--noinform", "--disable-debugger",
                 "--eval", "(require :asdf)",
-                "--eval", f'(asdf:load-asd (truename "{ROOT_DIR}/source-of-truth.asd"))',
+                "--eval", '(asdf:load-asd (truename (merge-pathnames "source-of-truth.asd" (uiop:ensure-directory-pathname (uiop:getenv "SOT_ROOT_DIR")))))',
                 "--eval", "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))",
-                "--eval", f'(sot:worker-loop :kb-path "{db_path}")',
+                "--eval", '(sot:worker-loop :kb-path (uiop:getenv "SOT_WORKER_DB") :allow-eval nil :read-only t)',
                 "--eval", "(sb-ext:exit)",
             ],
             cwd=ROOT_DIR,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
@@ -78,13 +89,20 @@ class SotWorker:
     def run(self, cmd: str) -> str:
         clean = cmd.replace("\n", " ").replace("\r", " ").strip()
         with self.lock:
-            self.proc.stdin.write(clean + "\n")
-            self.proc.stdin.flush()
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            try:
+                self.proc.stdin.write(clean + "\n")
+                self.proc.stdin.flush()
+            except BrokenPipeError:
+                self._start()
+                self.proc.stdin.write(clean + "\n")
+                self.proc.stdin.flush()
             lines = []
             while True:
                 line = self.proc.stdout.readline()
                 if not line:
-                    break
+                    raise RuntimeError("SBCL worker crashed while handling request.")
                 if line.strip() == "<<<SOT_END>>>":
                     break
                 lines.append(line)
@@ -99,6 +117,10 @@ class SotWorker:
                 self.proc.wait(timeout=5)
             except Exception:
                 self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    self.proc.kill()
 
 
 def llm_online() -> bool:
@@ -113,8 +135,8 @@ def auto_warm_llm():
     runner_bin = os.path.join(ROOT_DIR, "runner", "bin", "llama-server")
     start_sh = os.path.join(ROOT_DIR, "runner", "start-runner.sh")
     if os.path.exists(runner_bin) and os.path.exists(start_sh) and not llm_online():
-        log_f = open(os.path.join(ROOT_DIR, "runner", "llama-server.log"), "ab")
-        subprocess.Popen(["bash", start_sh], stdout=log_f, stderr=log_f, start_new_session=True)
+        with open(os.path.join(ROOT_DIR, "runner", "llama-server.log"), "ab") as log_f:
+            subprocess.Popen(["bash", start_sh], stdout=log_f, stderr=log_f, start_new_session=True)
 
 
 def make_handler(worker: SotWorker):
@@ -122,24 +144,13 @@ def make_handler(worker: SotWorker):
         def log_message(self, fmt, *args):
             sys.stderr.write(f"[HTTP] {self.address_string()} - {fmt % args}\n")
 
-        def send_cors_headers(self):
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-
         def send_json(self, status: int, obj: dict):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
-            self.send_cors_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-
-        def do_OPTIONS(self):
-            self.send_response(204)
-            self.send_cors_headers()
-            self.end_headers()
 
         def do_GET(self):
             if self.path in ("/", "/index.html"):
@@ -169,8 +180,17 @@ def make_handler(worker: SotWorker):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(min(length, 65536)).decode("utf-8")
+            except ValueError:
+                self.send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                return
+            if length <= 0 or length > 65536:
+                self.send_json(413 if length > 65536 else 400, {"ok": False, "error": "Invalid body size"})
+                return
+            try:
+                raw = self.rfile.read(length).decode("utf-8")
                 data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("JSON body must be an object")
             except Exception:
                 self.send_json(400, {"ok": False, "error": "Invalid JSON body"})
                 return
@@ -188,17 +208,22 @@ def make_handler(worker: SotWorker):
                     "error": f"Forbidden mode or raw Lisp eval disabled (allowed modes: {sorted(ALLOWED_MODES.keys())}).",
                 })
                 return
-            # Strip any trailing 'apply' on online/verify so HTTP stays strictly read-only
-            if mode in ("online", "verify") and text.lower().endswith(" apply"):
+            # Tokenize on whitespace & punctuation to block 'apply'/'save' bypasses
+            toks = [t for t in re.split(r"[\s(),;.]+", text.lower()) if t]
+            if mode in ("online", "verify", "define", "about") and toks and toks[-1] in ("apply", "save"):
                 self.send_json(403, {
                     "ok": False,
-                    "error": "Write mode ('apply') is disabled on this read-only HTTP server.",
+                    "error": "Write modifiers ('apply'/'save') are disabled on this read-only HTTP server.",
                 })
                 return
 
             verb = ALLOWED_MODES[mode]
             t0 = time.perf_counter()
-            output = worker.run(f"{verb} {text}")
+            try:
+                output = worker.run(f"{verb} {text}")
+            except Exception as e:
+                self.send_json(500, {"ok": False, "error": str(e)})
+                return
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
             self.send_json(200, {
@@ -223,11 +248,17 @@ def main():
     print(f"Loading Source of Truth LMDB: {args.db} ...", flush=True)
     worker = SotWorker(args.db)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(worker))
+    server.daemon_threads = True
+
+    def _handle_sigterm(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     print(f"Source of Truth Web UI & API ready at http://{args.host}:{args.port}/", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down cleanly...")
+        print("\nShutting down cleanly...", flush=True)
     finally:
         server.server_close()
         worker.close()

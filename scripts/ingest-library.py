@@ -30,6 +30,7 @@ LLM_BASE = f"http://127.0.0.1:{LLM_PORT}"
 
 SUPPORTED_EXTS = {".md", ".txt", ".pdf", ".rst", ".org"}
 CHUNK_TARGET_CHARS = 750
+MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MiB safety cap per document
 
 TRIPLE_EXTRACT_SCHEMA = {
     "type": "object",
@@ -100,8 +101,10 @@ def chunk_paragraphs(text: str, max_chars: int = CHUNK_TARGET_CHARS) -> list[str
 
 
 def extract_markdown_chunks(path: str, base_title: str) -> list[dict]:
+    if os.path.getsize(path) > MAX_FILE_BYTES:
+        return []
     with open(path, "r", encoding="utf-8", errors="replace") as f:
-        raw = f.read()
+        raw = f.read(MAX_FILE_BYTES)
     # Split by Markdown headings (#, ##, ###)
     sections = re.split(r"(?m)^(#{1,4}\s+.+)$", raw)
     chunks = []
@@ -116,7 +119,10 @@ def extract_markdown_chunks(path: str, base_title: str) -> list[dict]:
             return
         for part_i, ch in enumerate(chunk_paragraphs(body), start=1):
             sec_idx += 1
-            title = cur_heading if part_i == 1 else f"{cur_heading} (part {part_i})"
+            # Prefix heading with base_title when different so '# Overview' across
+            # two different files never collide on the same passage slug!
+            label = cur_heading if cur_heading.lower() == base_title.lower() else f"{base_title}: {cur_heading}"
+            title = label if part_i == 1 else f"{label} (part {part_i})"
             chunks.append({
                 "title": title,
                 "text": ch,
@@ -232,6 +238,16 @@ def main():
     ap.add_argument("--extract-triples", action="store_true", help="Also extract (S P O) triples via local LLM")
     ap.add_argument("--sexp", action="store_true", help="Output Lisp S-expression")
     args = ap.parse_args()
+    trust_clamped = max(0, min(100, int(args.trust)))
+
+    # Check LLM health once up front if triple extraction is requested
+    llm_ok = False
+    if args.extract_triples:
+        try:
+            with urllib.request.urlopen(f"{LLM_BASE}/health", timeout=2) as r:
+                llm_ok = r.status == 200
+        except Exception:
+            llm_ok = False
 
     target = args.target if os.path.isabs(args.target) else os.path.join(ROOT_DIR, args.target)
     files = collect_files(target)
@@ -253,11 +269,11 @@ def main():
                 "text": ch["text"],
                 "source": src_name,
                 "url": ch["url"],
-                "trust": args.trust,
+                "trust": trust_clamped,
             })
-            if args.extract_triples:
+            if args.extract_triples and llm_ok:
                 for tr in extract_triples_llm(ch["text"]):
-                    triples.append({"triple": tr, "source": src_name, "trust": args.trust})
+                    triples.append({"triple": tr, "source": src_name, "trust": trust_clamped})
 
     if args.sexp:
         p_sexps = []

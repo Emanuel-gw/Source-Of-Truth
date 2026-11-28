@@ -5,7 +5,7 @@ set -euo pipefail
 # serving Dolphin3.0-Llama3.2-3B (or any .gguf passed as $1) on 127.0.0.1:8089.
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODEL="${1:-$DIR/runner/models/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf}"
+MODEL="${1:-${SOT_LLM_MODEL:-$DIR/runner/models/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf}}"
 PORT="${SOT_LLM_PORT:-8089}"
 THREADS="${SOT_LLM_THREADS:-$(nproc)}"
 

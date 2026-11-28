@@ -173,14 +173,25 @@ def main():
         )
         return
 
-    res = translate(q)
-    intent = (res.get("intent") or "FACT").upper()
-    topic = (res.get("topic") or q).strip()
-    s = clean_term(res["subject"])
-    raw_p = res["predicate"].upper()
+    try:
+        res = translate(q)
+        if not isinstance(res, dict):
+            res = {}
+    except Exception:
+        res = {}
+
+    intent = str(res.get("intent") or "FACT").upper()
+    if intent not in ("FACT", "EXPLAIN", "VERIFY"):
+        intent = "FACT"
+    topic = str(res.get("topic") or q).strip()
+    s = clean_term(str(res.get("subject") or topic))
+    raw_p = str(res.get("predicate") or "UNKNOWN").upper()
     p = PREDICATE_MAP.get(raw_p, raw_p)
-    o = clean_term(res["object"])
-    at = "NIL" if res.get("at") is None else str(int(res["at"]))
+    o = clean_term(str(res.get("object") or "?X"))
+    try:
+        at = "NIL" if res.get("at") is None else str(int(res["at"]))
+    except Exception:
+        at = "NIL"
     print(
         f"(:INTENT :{intent} :TOPIC {to_lisp_str(topic)} "
         f":SUBJECT {to_lisp_str(s)} :PREDICATE {to_lisp_str(p)} :OBJECT {to_lisp_str(o)} :AT {at})"

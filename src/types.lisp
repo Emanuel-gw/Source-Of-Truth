@@ -56,6 +56,11 @@ Maps suppressed triple -> the winning triple that overruled it.")
 list of derived triples that depend on (NOT T). Makes assumption invalidation
 O(1) instead of scanning the entire belief store on every TELL!")
 
+(defparameter *derived-by-premise* (make-hash-table :test #'equal)
+  "O(1) reverse index for :DERIVED premises: maps premise triple P ->
+list of derived triples that depend on P. Eliminates O(N) full-DB scans
+during CASCADE-RETRACT-QUEUE on billion-scale LMDB stores!")
+
 (defparameter *query-time* nil
   "Dynamic temporal query point (integer year/timestamp, or NIL for present).
 Bound automatically by (ASK ... :AT <time>) and (EXPLAIN ... :AT <time>).")

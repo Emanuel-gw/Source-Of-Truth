@@ -44,21 +44,41 @@ from TEXT."
       (flush))
     (nreverse tokens)))
 
+(defparameter +max-passage-slug-chars+ 180
+  "Safe max length for passage slugs well below LMDB's 511-byte key limit.")
+
+(defparameter +max-passage-tok-chars+ 64
+  "Safe max length for indexed keyword tokens.")
+
+(defun clamp-key-str (str max-len)
+  "Clamp STR to MAX-LEN chars (appending a short deterministic hash if truncated)."
+  (if (<= (length str) max-len)
+      str
+      (format nil "~A-~8,'0X"
+              (subseq str 0 (- max-len 9))
+              (logand (sxhash str) #xFFFFFFFF))))
+
 (defun canonical-passage-slug (topic)
-  "Normalize TOPIC string into a canonical uppercase hyphenated slug."
-  (let* ((toks (passage-tokens topic)))
-    (if toks
-        (format nil "~{~A~^-~}" toks)
-        (string-upcase (string-trim '(#\Space #\Tab #\Newline #\Return #\? #\. #\!)
-                                    (or topic ""))))))
+  "Normalize TOPIC string into a canonical uppercase hyphenated slug
+safely bounded under LMDB's 511-byte key limit."
+  (let* ((toks (passage-tokens topic))
+         (raw (if toks
+                  (format nil "~{~A~^-~}" toks)
+                  (string-upcase (string-trim '(#\Space #\Tab #\Newline #\Return #\? #\. #\!)
+                                              (or topic ""))))))
+    (if (zerop (length raw))
+        ""
+        (clamp-key-str raw +max-passage-slug-chars+))))
 
 (defun make-passage-tok-key (tok slug)
-  "Encode inverted index key as UTF-8 bytes: <TOKEN>\\0<SLUG>."
-  (str->octets (concatenate 'string tok (string #\Null) slug)))
+  "Encode inverted index key as UTF-8 bytes: <TOKEN>\\0<SLUG> (guaranteed <= 511 bytes)."
+  (let ((ctok (clamp-key-str tok +max-passage-tok-chars+))
+        (cslug (clamp-key-str slug +max-passage-slug-chars+)))
+    (str->octets (concatenate 'string ctok (string #\Null) cslug))))
 
 (defun make-passage-tok-prefix (tok)
   "Encode prefix <TOKEN>\\0 for scanning all passage slugs containing TOK."
-  (str->octets (concatenate 'string tok (string #\Null))))
+  (str->octets (concatenate 'string (clamp-key-str tok +max-passage-tok-chars+) (string #\Null))))
 
 (defun serialize-passage (plist)
   (str->octets
@@ -73,7 +93,9 @@ from TEXT."
       (read-from-string (sb-ext:octets-to-string bytes :external-format :utf-8)))))
 
 (defun store-get-passage (slug &optional (store (ensure-store)))
-  "Fetch a passage plist by canonical SLUG, or NIL if not found."
+  "Fetch a passage plist by canonical SLUG, or NIL if not found or empty."
+  (when (or (null slug) (zerop (length slug)))
+    (return-from store-get-passage nil))
   (etypecase store
     (memory-store
      (gethash slug (memory-store-passages store)))
@@ -166,6 +188,8 @@ Updates both the primary passage store and the inverted keyword index."
 (defun forget-passage (topic &optional (store (ensure-store)))
   "Delete the passage stored under TOPIC (or its canonical slug). Returns T if removed."
   (let ((slug (canonical-passage-slug topic)))
+    (when (zerop (length slug))
+      (return-from forget-passage nil))
     (etypecase store
       (memory-store
        (let ((old (gethash slug (memory-store-passages store))))
@@ -203,15 +227,18 @@ Updates both the primary passage store and the inverted keyword index."
                 (memory-store-passages store)))
       (lmdb-store
        (with-store-txn (store :read-only t)
-         (lmdb-map-prefix-bytes
-          (lmdb-store-active-txn store)
-          (lmdb-store-dbi-passages store)
-          +empty-octets+
-          (lambda (_k v)
-            (declare (ignore _k))
-            (when (< (length out) limit)
-              (push (deserialize-passage v) out)))))))
-    (sort out #'string< :key (lambda (p) (or (getf p :title) "")))))
+         (block scan
+           (lmdb-map-prefix-bytes
+            (lmdb-store-active-txn store)
+            (lmdb-store-dbi-passages store)
+            +empty-octets+
+            (lambda (_k v)
+              (declare (ignore _k))
+              (push (deserialize-passage v) out)
+              (when (>= (length out) limit)
+                (return-from scan))))))))
+    (let ((sorted (sort out #'string< :key (lambda (p) (or (getf p :title) "")))))
+      (subseq sorted 0 (min limit (length sorted))))))
 
 (defun format-passage (p &key (stream t))
   "Pretty-print a Verified Passage with full provenance."
@@ -228,23 +255,25 @@ Updates both the primary passage store and the inverted keyword index."
 
 (defun lookup (query &key (limit 3) (stream nil) (store (ensure-store)))
   "Search the Local Verified Passage Store (< 1 ms, offline) by exact topic
-slug or keyword overlap. Returns a ranked list of passage plists."
+slug or keyword overlap. Uses a single read-only LMDB transaction."
   (let* ((q-slug (canonical-passage-slug query))
          (q-toks (passage-tokens query))
-         (hits   (make-hash-table :test #'equal)))
-    ;; 1. Exact slug hit gets a big boost
-    (let ((exact (store-get-passage q-slug store)))
-      (when exact
-        (setf (gethash q-slug hits) (+ 100 (length q-toks)))))
-    ;; 2. Inverted keyword index scan
-    (when q-toks
-      (etypecase store
-        (memory-store
-         (dolist (tok q-toks)
-           (dolist (slug (gethash tok (memory-store-passage-tok store)))
-             (incf (gethash slug hits 0) 10))))
-        (lmdb-store
-         (with-store-txn (store :read-only t)
+         (hits   (make-hash-table :test #'equal))
+         (scored '()))
+    (with-store-txn (store :read-only t)
+      ;; 1. Exact slug hit gets a big boost
+      (when (plusp (length q-slug))
+        (let ((exact (store-get-passage q-slug store)))
+          (when exact
+            (setf (gethash q-slug hits) (+ 100 (length q-toks))))))
+      ;; 2. Inverted keyword index scan
+      (when q-toks
+        (etypecase store
+          (memory-store
+           (dolist (tok q-toks)
+             (dolist (slug (gethash tok (memory-store-passage-tok store)))
+               (incf (gethash slug hits 0) 10))))
+          (lmdb-store
            (let ((txn (lmdb-store-active-txn store))
                  (tdbi (lmdb-store-dbi-passage-tok store)))
              (dolist (tok q-toks)
@@ -256,9 +285,8 @@ slug or keyword overlap. Returns a ranked list of passage plists."
                     (declare (ignore _v))
                     (let ((slug (sb-ext:octets-to-string
                                  (subseq k plen) :external-format :utf-8)))
-                      (incf (gethash slug hits 0) 10)))))))))))
-    ;; 3. Materialize & rank by (keyword-score + title-bonus + trust/10)
-    (let ((scored '()))
+                      (incf (gethash slug hits 0) 10))))))))))
+      ;; 3. Materialize & rank inside the same read-only transaction
       (maphash
        (lambda (slug kw-score)
          (let ((p (store-get-passage slug store)))
@@ -266,7 +294,6 @@ slug or keyword overlap. Returns a ranked list of passage plists."
              (let* ((title-toks (passage-tokens (getf p :title)))
                     (title-hits (count-if (lambda (t1) (member t1 title-toks :test #'string=))
                                           q-toks))
-                    ;; Require at least half of query tokens (or exact hit) for multi-word queries
                     (min-needed (if (<= (length q-toks) 1) 1 (ceiling (length q-toks) 2)))
                     (matched-toks (floor kw-score 10)))
                (when (or (>= kw-score 100) (>= matched-toks min-needed))
@@ -274,15 +301,15 @@ slug or keyword overlap. Returns a ranked list of passage plists."
                                 (floor (getf p :trust 0) 10))
                              p)
                        scored))))))
-       hits)
-      (setf scored (sort scored #'> :key #'car))
-      (let ((results (mapcar #'cdr (subseq scored 0 (min limit (length scored))))))
-        (when stream
-          (if results
-              (progn
-                (format stream "~&[Local Verified Passages] (~D match~:[es~;~]):~%"
-                        (length results) (= (length results) 1))
-                (dolist (p results)
-                  (format-passage p :stream stream)))
-              (format stream "~&No local verified passages matched ~S.~%" query)))
-        results))))
+       hits))
+    (setf scored (sort scored #'> :key #'car))
+    (let ((results (mapcar #'cdr (subseq scored 0 (min limit (length scored))))))
+      (when stream
+        (if results
+            (progn
+              (format stream "~&[Local Verified Passages] (~D match~:[es~;~]):~%"
+                      (length results) (= (length results) 1))
+              (dolist (p results)
+                (format-passage p :stream stream)))
+            (format stream "~&No local verified passages matched ~S.~%" query)))
+      results)))

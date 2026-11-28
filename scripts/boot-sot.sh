@@ -55,14 +55,31 @@ for arg in "$@"; do
 done
 
 LLM_PID=""
+WEB_PID=""
+SIGNAL_STOP=0
+
 cleanup() {
+  local rc=$?
   echo "[Boot] Shutting down Source of Truth services..."
+  if [ -n "$WEB_PID" ] && kill -0 "$WEB_PID" 2>/dev/null; then
+    kill -TERM "$WEB_PID" 2>/dev/null || true
+    wait "$WEB_PID" 2>/dev/null || true
+  fi
   if [ -n "$LLM_PID" ] && kill -0 "$LLM_PID" 2>/dev/null; then
-    kill "$LLM_PID" 2>/dev/null || true
+    kill -TERM "$LLM_PID" 2>/dev/null || true
     wait "$LLM_PID" 2>/dev/null || true
   fi
+  if [ "$SIGNAL_STOP" -eq 1 ]; then
+    exit 0
+  fi
+  exit "$rc"
 }
-trap cleanup SIGTERM SIGINT
+on_signal() {
+  SIGNAL_STOP=1
+  exit 0
+}
+trap on_signal SIGTERM SIGINT
+trap cleanup EXIT
 
 echo "============================================================"
 echo " Source of Truth — Boot & Integrity Check"
@@ -116,11 +133,11 @@ fi
 DB_SIZE="$(du -sh "$DB_PATH/data.mdb" | awk '{print $1}')"
 echo "  Found data.mdb ($DB_SIZE) — running SBCL LMDB read & B+tree check..."
 
-sbcl --noinform --disable-debugger \
+SOT_ROOT_DIR="$ROOT_DIR" SOT_CHECK_DB="$DB_PATH" sbcl --noinform --disable-debugger \
   --eval '(require :asdf)' \
-  --eval "(asdf:load-asd (truename \"$ROOT_DIR/source-of-truth.asd\"))" \
+  --eval '(asdf:load-asd (truename (merge-pathnames "source-of-truth.asd" (uiop:ensure-directory-pathname (uiop:getenv "SOT_ROOT_DIR")))))' \
   --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
-  --eval "(sot:open-kb \"$DB_PATH\")" \
+  --eval '(sot:open-kb (uiop:getenv "SOT_CHECK_DB"))' \
   --eval '(let ((b (sot::store-belief-count))
                 (l (sot::store-label-count))
                 (p (sot:passage-count)))
@@ -139,14 +156,15 @@ fi
 # 3. Local SearXNG Metasearch Container (127.0.0.1:8888)
 # ---------------------------------------------------------------------------
 echo "[3/5] Starting local SearXNG metasearch (127.0.0.1:$SEARXNG_PORT)..."
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   if [ -f "$ROOT_DIR/searxng/start-searxng.sh" ]; then
-    bash "$ROOT_DIR/searxng/start-searxng.sh"
+    SOT_SEARXNG_PORT="$SEARXNG_PORT" bash "$ROOT_DIR/searxng/start-searxng.sh" || \
+      echo "  [WARN] SearXNG failed to start; continuing with Wikipedia/arXiv/RSS."
   else
     echo "  [WARN] searxng/start-searxng.sh not found; skipping SearXNG."
   fi
 else
-  echo "  [WARN] Docker daemon not running; continuing without SearXNG (Wikipedia/arXiv/RSS still active)."
+  echo "  [WARN] Docker or docker compose v2 not available; continuing without SearXNG."
 fi
 
 # ---------------------------------------------------------------------------

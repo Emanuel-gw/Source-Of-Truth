@@ -221,10 +221,11 @@ provenance or full S-expression UTF-8 bytes."
   (dbi-labels-l2i  0 :type integer)
   (dbi-passages    0 :type integer)
   (dbi-passage-tok 0 :type integer)
-  (s2i-cache       (make-hash-table :test #'equal))
-  (i2s-cache       (make-hash-table :test #'eql))
-  (next-id         1 :type integer)
-  (active-txn      nil))
+  (s2i-cache          (make-hash-table :test #'equal))
+  (i2s-cache          (make-hash-table :test #'eql))
+  (next-id            1 :type integer)
+  (active-txn         nil)
+  (active-txn-rdonly  nil))
 
 (defun ensure-store ()
   "Return the active *STORE*, initializing a MEMORY-STORE if none is open."
@@ -244,40 +245,46 @@ provenance or full S-expression UTF-8 bytes."
   "Open or create a v4.0 64-bit LMDB-STORE at DIR.
 Default MAP-SIZE is 256 GiB of virtual address space (uses zero physical RAM
 or disk beyond actual written pages, and accommodates full Wikidata cleanly)."
-  (let* ((env (lmdb-open-env dir :map-size map-size :max-dbs 16 :nosync nosync))
-         (txn (lmdb-begin-txn env :read-only nil))
-         (committed nil))
+  (let ((env (lmdb-open-env dir :map-size map-size :max-dbs 16 :nosync nosync))
+        (txn nil)
+        (txn-closed nil)
+        (store-ready nil))
     (unwind-protect
-         (let* ((spo  (lmdb-open-dbi txn "spo64"))
-                (pos  (lmdb-open-dbi txn "pos64"))
-                (osp  (lmdb-open-dbi txn "osp64"))
-                (meta (lmdb-open-dbi txn "meta"))
-                (s2i  (lmdb-open-dbi txn "dict-s2i"))
-                (i2s  (lmdb-open-dbi txn "dict-i2s"))
-                (li2l (lmdb-open-dbi txn "labels-i2l"))
-                (ll2i (lmdb-open-dbi txn "labels-l2i"))
-                (pass (lmdb-open-dbi txn "passages"))
-                (ptok (lmdb-open-dbi txn "passage-tok"))
-                (next-id (multiple-value-bind (val found-p)
-                             (lmdb-get-str txn meta "dict-next-id")
-                           (if found-p (parse-integer val) 1))))
-           (lmdb-commit-txn txn)
-           (setf committed t)
-           (make-lmdb-store :path dir
-                            :env env
-                            :dbi-spo spo
-                            :dbi-pos pos
-                            :dbi-osp osp
-                            :dbi-meta meta
-                            :dbi-dict-s2i s2i
-                            :dbi-dict-i2s i2s
-                            :dbi-labels-i2l li2l
-                            :dbi-labels-l2i ll2i
-                            :dbi-passages pass
-                            :dbi-passage-tok ptok
-                            :next-id next-id))
-      (unless committed
-        (lmdb-abort-txn txn)
+         (progn
+           (setf txn (lmdb-begin-txn env :read-only nil))
+           (let* ((spo  (lmdb-open-dbi txn "spo64"))
+                  (pos  (lmdb-open-dbi txn "pos64"))
+                  (osp  (lmdb-open-dbi txn "osp64"))
+                  (meta (lmdb-open-dbi txn "meta"))
+                  (s2i  (lmdb-open-dbi txn "dict-s2i"))
+                  (i2s  (lmdb-open-dbi txn "dict-i2s"))
+                  (li2l (lmdb-open-dbi txn "labels-i2l"))
+                  (ll2i (lmdb-open-dbi txn "labels-l2i"))
+                  (pass (lmdb-open-dbi txn "passages"))
+                  (ptok (lmdb-open-dbi txn "passage-tok"))
+                  (next-id (multiple-value-bind (val found-p)
+                               (lmdb-get-str txn meta "dict-next-id")
+                             (if found-p (parse-integer val) 1))))
+             ;; Mark closed BEFORE mdb_txn_commit: liblmdb ALWAYS frees txn even on error!
+             (setf txn-closed t)
+             (lmdb-commit-txn txn)
+             (setf store-ready t)
+             (make-lmdb-store :path dir
+                              :env env
+                              :dbi-spo spo
+                              :dbi-pos pos
+                              :dbi-osp osp
+                              :dbi-meta meta
+                              :dbi-dict-s2i s2i
+                              :dbi-dict-i2s i2s
+                              :dbi-labels-i2l li2l
+                              :dbi-labels-l2i ll2i
+                              :dbi-passages pass
+                              :dbi-passage-tok ptok
+                              :next-id next-id)))
+      (when (and txn (not txn-closed))
+        (lmdb-abort-txn txn))
+      (unless store-ready
         (lmdb-close-env env)))))
 
 (defun close-lmdb-store (store)
@@ -289,28 +296,49 @@ or disk beyond actual written pages, and accommodates full Wikidata cleanly)."
 
 (defmacro with-store-txn ((store-expr &key (read-only nil)) &body body)
   "Execute BODY inside an LMDB transaction if STORE-EXPR is an LMDB-STORE.
-Reuses an outer active transaction cleanly if already inside one."
+Safe against liblmdb commit-error double-free, read-only->write nesting, and
+aborted dictionary cache poisoning."
   (let ((s-var (gensym "STORE-"))
         (txn-var (gensym "TXN-"))
-        (ok-var (gensym "OK-")))
-    `(let ((,s-var ,store-expr))
-       (if (and (lmdb-store-p ,s-var)
-                (null (lmdb-store-active-txn ,s-var)))
-           (let ((,txn-var (lmdb-begin-txn (lmdb-store-env ,s-var)
-                                           :read-only ,read-only))
-                 (,ok-var nil))
-             (setf (lmdb-store-active-txn ,s-var) ,txn-var)
-             (unwind-protect
-                  (multiple-value-prog1
-                      (progn ,@body)
-                    (if ,read-only
-                        (lmdb-abort-txn ,txn-var)
-                        (lmdb-commit-txn ,txn-var))
-                    (setf ,ok-var t))
-               (setf (lmdb-store-active-txn ,s-var) nil)
-               (unless ,ok-var
-                 (lmdb-abort-txn ,txn-var))))
-           (progn ,@body)))))
+        (closed-var (gensym "CLOSED-"))
+        (committed-var (gensym "COMMITTED-"))
+        (saved-next-id (gensym "NEXTID-"))
+        (ro-var (gensym "RO-")))
+    `(let ((,s-var ,store-expr)
+           (,ro-var ,read-only))
+       (cond
+         ((and (lmdb-store-p ,s-var)
+               (null (lmdb-store-active-txn ,s-var)))
+          (let ((,txn-var (lmdb-begin-txn (lmdb-store-env ,s-var) :read-only ,ro-var))
+                (,closed-var nil)
+                (,committed-var nil)
+                (,saved-next-id (lmdb-store-next-id ,s-var)))
+            (setf (lmdb-store-active-txn ,s-var) ,txn-var
+                  (lmdb-store-active-txn-rdonly ,s-var) ,ro-var)
+            (unwind-protect
+                 (multiple-value-prog1
+                     (progn ,@body)
+                   ;; Mark closed BEFORE commit/abort: mdb_txn_commit ALWAYS frees txn!
+                   (setf ,closed-var t)
+                   (if ,ro-var
+                       (lmdb-abort-txn ,txn-var)
+                       (lmdb-commit-txn ,txn-var))
+                   (setf ,committed-var t))
+              (setf (lmdb-store-active-txn ,s-var) nil
+                    (lmdb-store-active-txn-rdonly ,s-var) nil)
+              (unless ,closed-var
+                (lmdb-abort-txn ,txn-var))
+              ;; Roll back in-memory dict cache & next-id if a write txn aborted
+              (when (and (not ,ro-var) (not ,committed-var))
+                (clrhash (lmdb-store-s2i-cache ,s-var))
+                (clrhash (lmdb-store-i2s-cache ,s-var))
+                (setf (lmdb-store-next-id ,s-var) ,saved-next-id)))))
+         ((and (lmdb-store-p ,s-var)
+               (not ,ro-var)
+               (lmdb-store-active-txn-rdonly ,s-var))
+          (error "Cannot open a write LMDB transaction inside an active read-only transaction."))
+         (t
+          (progn ,@body))))))
 
 ;;; --------------------------------------------------------------------------
 ;;; 64-bit Tagged Dictionary Operations (Zero-Dict for Q<N> & P<N>!)
@@ -482,6 +510,14 @@ Routes LABEL triples into the dedicated compact Label DB automatically!"
        (let ((txn (lmdb-store-active-txn store))
              (eid (dict-intern-id store entity))
              (lstr (encode-atom label)))
+         ;; Clean up previous labels-l2i entry on overwrite to prevent phantom hits
+         (multiple-value-bind (old-bytes found-p)
+             (lmdb-get-bytes txn (lmdb-store-dbi-labels-i2l store) (make-u64-key-1 eid))
+           (when found-p
+             (let ((old-lstr (sb-ext:octets-to-string old-bytes :external-format :utf-8)))
+               (unless (string= old-lstr lstr)
+                 (lmdb-del-bytes txn (lmdb-store-dbi-labels-l2i store)
+                                 (make-l2i-key old-lstr eid))))))
          (lmdb-put-bytes txn (lmdb-store-dbi-labels-i2l store)
                          (make-u64-key-1 eid) (str->octets lstr))
          (lmdb-put-bytes txn (lmdb-store-dbi-labels-l2i store)
@@ -812,23 +848,50 @@ Routes LABEL queries to the dedicated compact Label DB transparently."
      (with-store-txn (store :read-only t)
        (lmdb-dbi-count (lmdb-store-active-txn store) (lmdb-store-dbi-labels-i2l store))))))
 
+(defun store-any-triple-with-s-p (s &optional (store (ensure-store)))
+  "O(log N) existence check: return T if S appears as subject of any triple."
+  (etypecase store
+    (memory-store
+     (or (not (null (gethash s (memory-store-by-s store))))
+         (not (null (gethash s (memory-store-labels-i2l store))))))
+    (lmdb-store
+     (with-store-txn (store :read-only t)
+       (let ((sid (dict-lookup-id store s)))
+         (when sid
+           (let ((key (make-u64-key-1 sid))
+                 (txn (lmdb-store-active-txn store)))
+             (or (lmdb-prefix-exists-p txn (lmdb-store-dbi-spo store) key)
+                 (nth-value 1 (lmdb-get-bytes txn (lmdb-store-dbi-labels-i2l store) key))))))))))
+
+(defun store-any-triple-with-o-p (o &optional (store (ensure-store)))
+  "O(log N) existence check: return T if O appears as object of any triple.
+Avoids materializing millions of incoming edges on hub entities like Q5."
+  (etypecase store
+    (memory-store
+     (not (null (gethash o (memory-store-by-o store)))))
+    (lmdb-store
+     (with-store-txn (store :read-only t)
+       (let ((oid (dict-lookup-id store o)))
+         (when oid
+           (lmdb-prefix-exists-p (lmdb-store-active-txn store)
+                                 (lmdb-store-dbi-osp store)
+                                 (make-u64-key-1 oid))))))))
+
 (defun store-map-beliefs (fn &optional (store (ensure-store)))
-  "Call (FN triple belief-obj) for every belief in STORE."
+  "Stream (FN triple belief-obj) for every belief in STORE without
+materializing all beliefs into RAM."
   (etypecase store
     (memory-store
      (maphash fn (memory-store-beliefs store)))
     (lmdb-store
-     (let ((pairs '()))
-       (with-store-txn (store :read-only t)
-         (lmdb-map-prefix-bytes
-          (lmdb-store-active-txn store)
-          (lmdb-store-dbi-spo store)
-          +empty-octets+
-          (lambda (k v)
-            (let ((tr (decode-spo64 store k)))
-              (push (cons tr (deserialize-belief tr v)) pairs)))))
-       (dolist (pair (nreverse pairs))
-         (funcall fn (car pair) (cdr pair)))))))
+     (with-store-txn (store :read-only t)
+       (lmdb-map-prefix-bytes
+        (lmdb-store-active-txn store)
+        (lmdb-store-dbi-spo store)
+        +empty-octets+
+        (lambda (k v)
+          (let ((tr (decode-spo64 store k)))
+            (funcall fn tr (deserialize-belief tr v)))))))))
 
 (defun store-clear (&optional (store (ensure-store)))
   "Remove all beliefs, indexes, labels, and dictionary entries from STORE."

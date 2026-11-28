@@ -29,8 +29,11 @@ Returns (values newly-derived newly-flagged-conflicts)."
       (values derived new-conflicts))))
 
 (defun auto-name (prefix)
-  "Generate a clean unique symbol in SOURCE-OF-TRUTH starting with PREFIX."
-  (intern (symbol-name (gensym prefix)) *sot-package*))
+  "Generate a clean unique symbol in SOURCE-OF-TRUTH starting with PREFIX
+that does not collide with any persisted rule or constraint across restarts."
+  (loop for sym = (intern (symbol-name (gensym prefix)) *sot-package*)
+        while (or (gethash sym *rules*) (gethash sym *constraints*))
+        finally (return sym)))
 
 ;;; --------------------------------------------------------------------------
 ;;; Storage & Batch Verbs: OPEN-KB, CLOSE-KB, WITH-BATCH
@@ -40,18 +43,24 @@ Returns (values newly-derived newly-flagged-conflicts)."
   "Open (or create) an LMDB-backed Source of Truth at directory DIR.
 All existing beliefs, indexes, and rules are restored instantaneously from
 disk with zero flat-file parsing overhead."
-  (when (lmdb-store-p *store*)
-    (close-lmdb-store *store*))
-  (setf *store* (open-lmdb-store dir :map-size map-size :nosync nosync)
-        *conflicts* '()
-        *next-conflict-id* 1)
-  (clrhash *rules*)
-  (clrhash *relations*)
-  (clrhash *constraints*)
-  (clrhash *suppressed*)
-  (load-meta-from-lmdb *store*)
-  (check-contradictions :warn nil)
-  *store*)
+  (let ((new-store (open-lmdb-store dir :map-size map-size :nosync nosync)))
+    (when (lmdb-store-p *store*)
+      (close-lmdb-store *store*))
+    (setf *store* new-store
+          *conflicts* '()
+          *next-conflict-id* 1)
+    (clrhash *rules*)
+    (clrhash *relations*)
+    (clrhash *constraints*)
+    (clrhash *suppressed*)
+    (clrhash *assumptions-by-triple*)
+    (clrhash *derived-by-premise*)
+    (load-meta-from-lmdb *store*)
+    ;; Only run global contradiction scan on small KBs (< 100k beliefs) so
+    ;; opening billion-scale Wikidata stays O(1) (~1 ms) and never OOMs.
+    (when (< (store-belief-count *store*) 100000)
+      (check-contradictions :warn nil))
+    *store*))
 
 (defun close-kb ()
   "Close the active LMDB-backed store and switch back to an in-memory store."
@@ -248,8 +257,8 @@ Returns a non-empty list of candidate atoms."
       (list term)
       (let* ((label-pred (normalize-atom "LABEL"))
              (by-label (mapcar #'first (store-query-triples :any label-pred term)))
-             (direct-p (or (store-query-triples term :any :any)
-                           (store-query-triples :any :any term)))
+             (direct-p (or (store-any-triple-with-s-p term)
+                           (store-any-triple-with-o-p term)))
              (cands (remove-duplicates
                      (if direct-p (cons term by-label) by-label)
                      :test #'equal)))
@@ -450,9 +459,10 @@ Returns a list of (entity-id :types (...) :description ...)."
                        ((eq local-res t)
                         (format stream "  TRUE~@[ (at ~D)~]~%" at))
                        ((listp local-res)
-                        (hydrate-wikidata-labels local-res)
-                        (dolist (item (subseq local-res 0 (min (length local-res) 15)))
-                          (format stream "  - ~A~%" (entity-display-name item)))
+                        (let ((shown (subseq local-res 0 (min (length local-res) 15))))
+                          (hydrate-wikidata-labels shown)
+                          (dolist (item shown)
+                            (format stream "  - ~A~%" (entity-display-name item))))
                         (when (> (length local-res) 15)
                           (format stream "  ... (+~D more)~%" (- (length local-res) 15)))))
                      (when (and (eq intent :verify) *conflicts*)
@@ -472,13 +482,15 @@ Returns a list of (entity-id :types (...) :description ...)."
                            (format stream "~&[Router] Not found in local DB -> verifying online via multi-source consensus...~%"))
                          (values (verify english-question :apply nil :stream stream) :online)))))))))))
 
-(defun ingest (&optional (path "library/") &key (source nil) (trust 95)
-                                                (extract-triples nil) (stream t))
+(defun ingest (path &key (source nil) (trust 95)
+                         (extract-triples nil) (stream t))
   "V3 Personal Library Ingestion: chunk & index local PDFs, Markdown, and text
 files from PATH into the LMDB Verified Passage Store with exact file/page
 provenance, and optionally extract key (S P O) triples into LMDB."
-  (let* ((cmd (append (list "python3" "scripts/ingest-library.py" "--sexp" path
-                            "--trust" (princ-to-string trust))
+  (let* ((eff-path (or path "library/"))
+         (eff-trust (max 0 (min 100 trust)))
+         (cmd (append (list "python3" "scripts/ingest-library.py" "--sexp" eff-path
+                            "--trust" (princ-to-string eff-trust))
                       (when source (list "--source" (princ-to-string source)))
                       (when extract-triples (list "--extract-triples"))))
          (output (uiop:run-program cmd :output :string :ignore-error-status nil))
@@ -494,7 +506,7 @@ provenance, and optionally extract key (S P O) triples into LMDB."
     (with-batch
       (dolist (p passages)
         (let ((src-kw (intern (string-upcase (getf p :source "LIBRARY")) :keyword))
-              (tr-val (getf p :trust trust)))
+              (tr-val (max 0 (min 100 (getf p :trust eff-trust)))))
           (trust src-kw tr-val)
           (note (getf p :title) (getf p :text)
                 :title (getf p :title)
@@ -507,16 +519,16 @@ provenance, and optionally extract key (S P O) triples into LMDB."
           (incf saved-p)))
       (dolist (tr triples)
         (let ((src-kw (intern (string-upcase (getf tr :source "LIBRARY")) :keyword))
-              (tr-val (getf tr :trust trust)))
-          (trust src-kw tr-val)
-          (handler-case
-              (progn
-                (tell (getf tr :triple) :source src-kw :disambiguate nil)
-                (incf saved-t))
-            (error () nil)))))
+              (tr-val (max 0 (min 100 (getf tr :trust eff-trust))))
+              (parsed (handler-case (parse-triple (getf tr :triple))
+                        (error () nil))))
+          (when parsed
+            (trust src-kw tr-val)
+            (tell parsed :source src-kw :disambiguate nil)
+            (incf saved-t)))))
     (when stream
       (format stream "~&[Personal Library] Ingested ~D file~:P -> ~D verified passage~:P~@[ + ~D triple~:P~] (trust=~D).~%"
-              nfiles saved-p (when (plusp saved-t) saved-t) trust))
+              nfiles saved-p (when (plusp saved-t) saved-t) eff-trust))
     (values saved-p saved-t nfiles)))
 
 (defun define (topic &key (save nil) (stream t))
@@ -574,7 +586,7 @@ bounds."
                              (let ((sym (normalize-atom tok)))
                                (if (wikidata-id-symbol-p sym)
                                    (let ((lbls (store-query-labels sym :any)))
-                                     (if lbls (symbol-name (third (first lbls))) tok))
+                                     (if lbls (princ-to-string (third (first lbls))) tok))
                                    tok)))
                            (tokenize-string claim-str))))
          (output (uiop:run-program

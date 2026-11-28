@@ -4,15 +4,20 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KB_PATH="${1:-$DIR/data/wikidata-full.lmdb/}"
 LLM_PORT="${SOT_LLM_PORT:-8089}"
+MODEL_PATH="${SOT_LLM_MODEL:-$DIR/runner/models/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf}"
 
 # Auto-warm the local stateless LLM runner in the background if installed and not yet running
-if [ -x "$DIR/runner/bin/llama-server" ] && ! curl -sf "http://127.0.0.1:$LLM_PORT/health" >/dev/null 2>&1; then
-  nohup bash "$DIR/runner/start-runner.sh" >"$DIR/runner/llama-server.log" 2>&1 &
+if [ -x "$DIR/runner/bin/llama-server" ] && [ -f "$MODEL_PATH" ] && command -v curl >/dev/null 2>&1; then
+  if ! curl -sf "http://127.0.0.1:$LLM_PORT/health" >/dev/null 2>&1; then
+    nohup bash "$DIR/runner/start-runner.sh" "$MODEL_PATH" >>"$DIR/runner/llama-server.log" 2>&1 &
+  fi
 fi
 
-exec sbcl --noinform \
+export SOT_ROOT_DIR="$DIR"
+export SOT_CLI_DB="$KB_PATH"
+exec sbcl --noinform --disable-debugger \
   --eval '(require :asdf)' \
-  --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
+  --eval '(asdf:load-asd (truename (merge-pathnames "source-of-truth.asd" (uiop:ensure-directory-pathname (uiop:getenv "SOT_ROOT_DIR")))))' \
   --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
-  --eval "(sot:shell :kb-path \"$KB_PATH\")" \
+  --eval '(sot:shell :kb-path (uiop:getenv "SOT_CLI_DB"))' \
   --eval '(sb-ext:exit)'
