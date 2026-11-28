@@ -191,6 +191,30 @@ _SAFE_OPENER = urllib.request.build_opener(
 )
 
 
+BLOCKED_DOMAIN_PREFIXES = (
+    "amazon.", "ebay.", "aliexpress.", "temu.", "walmart.", "shopee.", "mercadolivre.",
+    "mercadolibre.", "etsy.", "target.", "bestbuy.", "shein.",
+    "facebook.com", "fb.com", "instagram.com", "tiktok.com", "pinterest.", "x.com", "twitter.com",
+)
+
+
+def is_blocked_domain(dom: str) -> bool:
+    """Reject e-commerce/shopping and social-media spam domains."""
+    d = (dom or "").lower().strip(".")
+    if not d:
+        return True
+    for pat in BLOCKED_DOMAIN_PREFIXES:
+        if pat.endswith("."):
+            # Matches amazon.com, amazon.com.br, shop.amazon.co.uk, etc.
+            base = pat[:-1]
+            if d.startswith(pat) or (f".{base}." in d):
+                return True
+        else:
+            if d == pat or d.endswith("." + pat):
+                return True
+    return False
+
+
 def extract_domain(url: str) -> str:
     """Return normalized hostname without leading www. Uses parsed.hostname so
     userinfo (https://nasa.gov:x@attacker.example) can NEVER spoof a domain."""
@@ -396,7 +420,7 @@ def gather_searxng_evidence(query: str, trusted: dict[str, int]) -> list[dict]:
             verified = True
         else:
             dom = extract_domain(res_url)
-            if not dom:
+            if not dom or is_blocked_domain(dom):
                 continue
             score = UNVERIFIED_TRUST
             verified = False
@@ -529,7 +553,7 @@ def _parse_gnews_rss(xml: str, trusted: dict[str, int], allow_unverified: bool, 
             verified = True
         elif allow_unverified:
             dom = extract_domain(src_url)
-            if not dom or dom in ("news.google.com", "google.com"):
+            if not dom or dom in ("news.google.com", "google.com") or is_blocked_domain(dom):
                 continue
             score = UNVERIFIED_TRUST
             verified = False
