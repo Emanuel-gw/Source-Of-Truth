@@ -76,6 +76,7 @@ ALLOWED_CONTENT_TYPES = (
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
+        "response_type": {"type": "string", "enum": ["SIMPLE", "GUIDE"]},
         "main_subject": {"type": "string", "maxLength": 48},
         "thought": {"type": "string", "maxLength": 180},
         "sub_queries": {
@@ -85,21 +86,24 @@ PLAN_SCHEMA = {
             "items": {"type": "string", "maxLength": 80},
         },
     },
-    "required": ["main_subject", "thought", "sub_queries"],
+    "required": ["response_type", "main_subject", "thought", "sub_queries"],
     "additionalProperties": False,
 }
 
 
 GUIDE_QUERY_RE = re.compile(
     r"^\s*(how\s+to|how\s+do|how\s+does|steps\s+to|guide\s+to|recipe\s+for|"
-    r"solutions?\s+for|ways\s+to|treatments?\s+for|explain|define|describe|what\s+is|what\s+are)\b",
+    r"solutions?\s+for|ways\s+to|treatments?\s+for|explain|define|describe|what\s+is\s+(?:a|an)\b|what\s+are)\b",
     re.I,
 )
 
+SIMPLE_ATTR_RE = re.compile(r"^\s*what\s+is\s+the\s+.+?\s+of\b", re.I)
+
 
 def is_guide_query(claim: str) -> bool:
-    """Return True for explanatory, procedural, or how-to queries that benefit
-    from full-page plain-text context and a richer multi-sentence summary."""
+    """Fallback heuristic for GUIDE vs SIMPLE when LLM planner does not decide."""
+    if SIMPLE_ATTR_RE.match(claim or ""):
+        return False
     return bool(GUIDE_QUERY_RE.match(claim or ""))
 
 
@@ -802,23 +806,28 @@ def _llm_json_call(system_prompt: str, user_prompt: str, schema_name: str, schem
     return json.loads(data["choices"][0]["message"]["content"])
 
 
-def plan_research_queries(claim: str) -> tuple[str, list[str], str]:
-    """Stateless reasoning step: identify the MAIN SUBJECT and optionally add
-    1-2 short keyword sub-queries. ALWAYS preserves the user's original question
-    as sub_queries[0] so the planner never replaces what the user asked."""
+def plan_research_queries(claim: str) -> tuple[str, list[str], str, bool]:
+    """Stateless reasoning step: let the LLM decide SIMPLE vs GUIDE response type,
+    identify the MAIN SUBJECT, and optionally add 1-2 short keyword sub-queries.
+    ALWAYS preserves the user's original question as sub_queries[0]."""
     system_prompt = (
-        "You are a stateless search planner. Read ONLY the user's QUESTION below. "
-        "Set 'main_subject' to the 1-3 word core subject/entity the answer MUST be about. "
-        "Output 1 to 2 short 2-4 word search keyword phrases (NOT full sentences starting with Was/Did/Is) "
-        "that help look up entities or concepts in the user's QUESTION. "
+        "You are a stateless search planner. Read ONLY the user's QUESTION below.\n"
+        "1. Set 'response_type':\n"
+        "   - 'SIMPLE': a factual lookup, yes/no verification, date, number, capital, birthplace, or single short fact (e.g. 'What is the atomic number of Argon?', 'Is Hitler dead?', 'Who wrote Dune?').\n"
+        "   - 'GUIDE': a how-to, recipe, step-by-step instructions, solutions, or deep conceptual explanation (e.g. 'How to make bread', 'Explain silicon dangling bonds', 'Solutions for leg rash').\n"
+        "2. Set 'main_subject' to the 1-3 word core subject/entity the answer MUST be about.\n"
+        "3. Output 1 to 2 short 2-4 word search keyword phrases (NOT full sentences) about the QUESTION.\n"
         "Never invent unrelated topics. Respond ONLY with valid JSON matching the schema."
     )
     orig_q = clean_search_query(claim) or claim
     claim_kws = content_keywords(claim)
+    fallback_guide = is_guide_query(claim)
     try:
-        res = _llm_json_call(system_prompt, f"QUESTION: {claim}", "research_plan", PLAN_SCHEMA, max_tokens=180)
+        res = _llm_json_call(system_prompt, f"QUESTION: {claim}", "research_plan", PLAN_SCHEMA, max_tokens=200)
         thought = sanitize_plain_text(res.get("thought") or "")
         main_subj = sanitize_plain_text(res.get("main_subject") or "")
+        rtype = str(res.get("response_type") or "").upper()
+        guide_mode = (rtype == "GUIDE") if rtype in ("SIMPLE", "GUIDE") else fallback_guide
         # Guard main_subject against hallucinating an unrelated topic
         if main_subj and claim_kws:
             if not any(keyword_in_text(kw, main_subj.lower()) for kw in claim_kws):
@@ -839,9 +848,9 @@ def plan_research_queries(claim: str) -> tuple[str, list[str], str]:
                 final_sqs.append(sq)
             if len(final_sqs) >= 3:
                 break
-        return thought, final_sqs, main_subj
+        return thought, final_sqs, main_subj, guide_mode
     except Exception:
-        return "", [orig_q], ""
+        return "", [orig_q], "", fallback_guide
 
 
 def sanitize_page_body(raw: str) -> str:
@@ -1357,10 +1366,16 @@ def verify_claim(claim: str, stream_mode: bool = False) -> dict:
     _emit_event(stream_mode, {"type": "status", "message": "Checking local LLM server..."})
     ensure_llm_server()
 
-    # Step 1: Stateless Reasoning / Query Decomposition + Main Subject Extraction
-    _emit_event(stream_mode, {"type": "status", "message": "Identifying main subject & planning search..."})
-    thought, sub_queries, main_subject = plan_research_queries(claim)
-    _emit_event(stream_mode, {"type": "reasoning", "thought": thought, "sub_queries": sub_queries, "main_subject": main_subject})
+    # Step 1: Stateless Reasoning / Query Decomposition + Main Subject + SIMPLE vs GUIDE
+    _emit_event(stream_mode, {"type": "status", "message": "Classifying SIMPLE vs GUIDE & planning search..."})
+    thought, sub_queries, main_subject, guide_mode = plan_research_queries(claim)
+    _emit_event(stream_mode, {
+        "type": "reasoning",
+        "thought": thought,
+        "sub_queries": sub_queries,
+        "main_subject": main_subject,
+        "response_type": "GUIDE" if guide_mode else "SIMPLE",
+    })
 
     # Step 2: Gather 3-5 distinct domains across Verified + Safe Unverified fallback
     _emit_event(stream_mode, {"type": "status", "message": f"Searching verified & web sources for: {', '.join(sub_queries)}..."})
@@ -1381,13 +1396,13 @@ def verify_claim(claim: str, stream_mode: bool = False) -> dict:
         _emit_event(stream_mode, {"type": "done", "result": res})
         return res
 
-    # Step 3a: Clean Markdown Guide synthesis (outside JSON) for GUIDE / EXPLAIN queries
-    if is_guide_query(claim):
+    # Step 3a: Clean Markdown Guide synthesis (outside JSON) when LLM chose GUIDE
+    if guide_mode:
         res = synthesize_guide_markdown(claim, thought, evidence, stream_mode=stream_mode)
         _emit_event(stream_mode, {"type": "done", "result": res})
         return res
 
-    # Step 3b: Strict JSON-schema Multi-source Fact Verification + Grounded Consensus
+    # Step 3b: Strict JSON-schema Multi-source Fact Verification + Grounded Consensus (SIMPLE)
     _emit_event(stream_mode, {"type": "sources", "sources": [
         {"domain": e["domain"], "verified": e["verified"], "trust": e["trust"], "url": e["url"], "verdict": "..."}
         for e in evidence
