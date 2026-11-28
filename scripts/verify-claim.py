@@ -76,6 +76,7 @@ ALLOWED_CONTENT_TYPES = (
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
+        "main_subject": {"type": "string", "maxLength": 48},
         "thought": {"type": "string", "maxLength": 180},
         "sub_queries": {
             "type": "array",
@@ -84,7 +85,7 @@ PLAN_SCHEMA = {
             "items": {"type": "string", "maxLength": 80},
         },
     },
-    "required": ["thought", "sub_queries"],
+    "required": ["main_subject", "thought", "sub_queries"],
     "additionalProperties": False,
 }
 
@@ -777,15 +778,14 @@ def _llm_json_call(system_prompt: str, user_prompt: str, schema_name: str, schem
     return json.loads(data["choices"][0]["message"]["content"])
 
 
-def plan_research_queries(claim: str) -> tuple[str, list[str]]:
-    """Stateless reasoning step: identify entities/concepts and split complex
+def plan_research_queries(claim: str) -> tuple[str, list[str], str]:
+    """Stateless reasoning step: identify the MAIN SUBJECT and split complex
     questions into 1-3 focused plain-text web search sub-queries.
-    Includes a deterministic lexical sanity guard so a 3B model can NEVER
-    parrot an off-topic example (e.g., searching Pluto for a bread question)."""
+    Includes a deterministic lexical sanity guard."""
     system_prompt = (
         "You are a stateless search planner. Read ONLY the user's QUESTION below. "
-        "Identify the exact entities/concepts in THAT question, and output 1 to 3 short, "
-        "clean web search queries strictly about the user's QUESTION. "
+        "Set 'main_subject' to the 1-3 word core subject/entity the answer MUST be about. "
+        "Output 1 to 3 short, clean web search queries strictly about the user's QUESTION. "
         "Never invent unrelated topics. Respond ONLY with valid JSON matching the schema."
     )
     fallback_q = clean_keyword_query(claim) or claim
@@ -793,6 +793,11 @@ def plan_research_queries(claim: str) -> tuple[str, list[str]]:
     try:
         res = _llm_json_call(system_prompt, f"QUESTION: {claim}", "research_plan", PLAN_SCHEMA, max_tokens=180)
         thought = sanitize_plain_text(res.get("thought") or "")
+        main_subj = sanitize_plain_text(res.get("main_subject") or "")
+        # Guard main_subject against hallucinating an unrelated topic
+        if main_subj and claim_kws:
+            if not any(keyword_in_text(kw, main_subj.lower()) for kw in claim_kws):
+                main_subj = ""
         sqs = [
             re.sub(r"_+", " ", s).strip()
             for s in (res.get("sub_queries") or [])
@@ -803,10 +808,10 @@ def plan_research_queries(claim: str) -> tuple[str, list[str]]:
             joined = " ".join(sqs).lower()
             matched = sum(1 for kw in claim_kws if keyword_in_text(kw, joined))
             if matched < max(1, (len(claim_kws) + 1) // 2):
-                return thought, [fallback_q]
-        return thought, (sqs if sqs else [fallback_q])
+                return thought, [fallback_q], main_subj
+        return thought, (sqs if sqs else [fallback_q]), main_subj
     except Exception:
-        return "", [fallback_q]
+        return "", [fallback_q], ""
 
 
 def sanitize_page_body(raw: str) -> str:
@@ -1322,14 +1327,24 @@ def verify_claim(claim: str, stream_mode: bool = False) -> dict:
     _emit_event(stream_mode, {"type": "status", "message": "Checking local LLM server..."})
     ensure_llm_server()
 
-    # Step 1: Stateless Reasoning / Query Decomposition
-    _emit_event(stream_mode, {"type": "status", "message": "Planning search sub-queries..."})
-    thought, sub_queries = plan_research_queries(claim)
-    _emit_event(stream_mode, {"type": "reasoning", "thought": thought, "sub_queries": sub_queries})
+    # Step 1: Stateless Reasoning / Query Decomposition + Main Subject Extraction
+    _emit_event(stream_mode, {"type": "status", "message": "Identifying main subject & planning search..."})
+    thought, sub_queries, main_subject = plan_research_queries(claim)
+    _emit_event(stream_mode, {"type": "reasoning", "thought": thought, "sub_queries": sub_queries, "main_subject": main_subject})
 
     # Step 2: Gather 3-5 distinct domains across Verified + Safe Unverified fallback
     _emit_event(stream_mode, {"type": "status", "message": f"Searching verified & web sources for: {', '.join(sub_queries)}..."})
     evidence = gather_multi_source_evidence(claim, sub_queries, trusted)
+    # Main-subject filter: if LLM identified a core subject, skip excerpts that don't mention it at all
+    if main_subject and evidence:
+        subj_kws = content_keywords(main_subject)
+        if subj_kws:
+            focused = [
+                ev for ev in evidence
+                if any(keyword_in_text(kw, f"{ev.get('title', '')} {ev.get('text', '')}".lower()) for kw in subj_kws)
+            ]
+            if focused:
+                evidence = focused
     if not evidence:
         _emit_event(stream_mode, {"type": "status", "message": "No web sources found — using quarantined [LLM-ONLY] fallback..."})
         res = fallback_llm_only(claim, thought)

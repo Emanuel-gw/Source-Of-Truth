@@ -54,6 +54,7 @@ TRANSLATE_SCHEMA = {
     "type": "object",
     "properties": {
         "intent": {"type": "string", "enum": ["FACT", "EXPLAIN", "VERIFY"]},
+        "main_subject": {"type": "string", "maxLength": 48},
         "topic": {"type": "string", "maxLength": 80},
         "subject": {"type": "string", "maxLength": 64},
         "predicate": {
@@ -68,7 +69,7 @@ TRANSLATE_SCHEMA = {
         "object": {"type": "string", "maxLength": 64},
         "at": {"type": ["integer", "null"]},
     },
-    "required": ["intent", "topic", "subject", "predicate", "object", "at"],
+    "required": ["intent", "main_subject", "topic", "subject", "predicate", "object", "at"],
     "additionalProperties": False,
 }
 
@@ -115,6 +116,7 @@ def translate(question: str) -> dict:
         "- FACT: asks for a specific factual relation/attribute (who/where/when/what capital/atomic number/director).\n"
         "- EXPLAIN: asks for a definition, concept, mechanism, or open-ended explanation ('What is X?', 'How does X work?').\n"
         "- VERIFY: a yes/no question or factual claim to verify ('Is Pluto a planet?', 'Does Earth orbit the Sun?', 'Was X true in 1990?').\n"
+        "Set 'main_subject' to the 1-3 word core subject/noun the answer MUST be about (e.g. 'bread', 'silicon dangling bonds', 'Pluto', 'Albert Einstein').\n"
         "Set 'topic' to the clean core concept/entity phrase (strip 'What is', 'Explain', etc.).\n"
         "Then translate into ONE 3-part triple (subject, predicate, object) + optional integer year 'at':\n"
         "- Use '?x' for the unknown slot in FACT questions.\n"
@@ -167,9 +169,11 @@ def main():
     # 0ms deterministic fast-path for obvious EXPLAIN/DEFINE queries
     fast_topic = detect_obvious_explain(q)
     if fast_topic:
-        slug = clean_term(fast_topic)
+        # Clean filler tails like ", give full steps" for the main_subject anchor
+        main_subj = re.split(r"[,;:]|\b(?:give|with|using|full|exact|steps?)\b", fast_topic, maxsplit=1, flags=re.I)[0].strip() or fast_topic
+        slug = clean_term(main_subj)
         print(
-            f"(:INTENT :EXPLAIN :TOPIC {to_lisp_str(fast_topic)} "
+            f"(:INTENT :EXPLAIN :MAIN-SUBJECT {to_lisp_str(main_subj)} :TOPIC {to_lisp_str(fast_topic)} "
             f":SUBJECT {to_lisp_str(slug)} :PREDICATE \"UNKNOWN\" :OBJECT \"?X\" :AT NIL)"
         )
         return
@@ -185,7 +189,8 @@ def main():
     if intent not in ("FACT", "EXPLAIN", "VERIFY"):
         intent = "FACT"
     topic = str(res.get("topic") or q).strip()
-    s = clean_term(str(res.get("subject") or topic))
+    main_subj = str(res.get("main_subject") or topic).strip()
+    s = clean_term(str(res.get("subject") or main_subj))
     raw_p = str(res.get("predicate") or "UNKNOWN").upper()
     p = PREDICATE_MAP.get(raw_p, raw_p)
     o = clean_term(str(res.get("object") or "?X"))
@@ -194,7 +199,7 @@ def main():
     except Exception:
         at = "NIL"
     print(
-        f"(:INTENT :{intent} :TOPIC {to_lisp_str(topic)} "
+        f"(:INTENT :{intent} :MAIN-SUBJECT {to_lisp_str(main_subj)} :TOPIC {to_lisp_str(topic)} "
         f":SUBJECT {to_lisp_str(s)} :PREDICATE {to_lisp_str(p)} :OBJECT {to_lisp_str(o)} :AT {at})"
     )
 

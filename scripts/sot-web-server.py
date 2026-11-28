@@ -319,12 +319,14 @@ def make_handler(worker: SotWorker, allow_model_switch: bool = False):
                     except Exception:
                         tr_out = ""
                     intent_m = re.search(r":INTENT\s+:(\w+)", tr_out)
+                    subj_main_m = re.search(r':MAIN-SUBJECT\s+"((?:\\.|[^"\\])*)"', tr_out)
                     topic_m = re.search(r':TOPIC\s+"((?:\\.|[^"\\])*)"', tr_out)
                     subj_m = re.search(r':SUBJECT\s+"((?:\\.|[^"\\])*)"', tr_out)
                     pred_m = re.search(r':PREDICATE\s+"((?:\\.|[^"\\])*)"', tr_out)
                     obj_m = re.search(r':OBJECT\s+"((?:\\.|[^"\\])*)"', tr_out)
                     at_m = re.search(r":AT\s+(\d+)", tr_out)
                     intent = intent_m.group(1) if intent_m else "FACT"
+                    main_subj = subj_main_m.group(1) if subj_main_m else (topic_m.group(1) if topic_m else text)
                     topic = topic_m.group(1) if topic_m else text
                     pred = pred_m.group(1) if pred_m else "UNKNOWN"
                     if intent != "EXPLAIN" and pred != "UNKNOWN" and subj_m and obj_m:
@@ -337,8 +339,8 @@ def make_handler(worker: SotWorker, allow_model_switch: bool = False):
                             sse_send({"type": "local", "mode": mode, "output": out_txt,
                                       "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})
                             return
-                    # Check local Verified Passages before going online
-                    loc_p = worker.run(f"lookup {topic}")
+                    # Check local Verified Passages using the extracted main_subject!
+                    loc_p = worker.run(f"lookup {main_subj}")
                     if loc_p and not loc_p.startswith("No local verified passages"):
                         sse_send({"type": "local", "mode": mode, "output": loc_p,
                                   "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})

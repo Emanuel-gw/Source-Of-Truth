@@ -294,75 +294,123 @@ Updates both the primary passage store and the inverted keyword index."
   (when (plusp (length (or (getf p :url) "")))
     (format stream "    URL: ~A~%" (getf p :url))))
 
-(defun lookup (query &key (limit 3) (stream nil) (store (ensure-store)))
-  "Search the Local Verified Passage Store (< 1 ms, offline) by exact topic
-slug, keyword overlap, and hybrid semantic vectors. Uses a single read-only LMDB txn."
-  (let* ((q-slug   (canonical-passage-slug query))
-         (q-toks   (passage-tokens query))
-         (kw-hits  (make-hash-table :test #'equal))
-         (vec-hits (make-hash-table :test #'equal))
+(defun passage-contains-subject-p (p required-toks)
+  "Return T if passage P's title or text contains at least one token from REQUIRED-TOKS."
+  (if (null required-toks)
+      t
+      (let ((ptoks (append (passage-tokens (getf p :title))
+                           (passage-tokens (getf p :text)))))
+        (some (lambda (rt)
+                (some (lambda (pt)
+                        (or (string= rt pt)
+                            (and (>= (length rt) 4) (<= (length rt) (length pt))
+                                 (string= rt pt :end2 (length rt)))))
+                      ptoks))
+              required-toks))))
+
+(defun lookup (query &key (limit 3) (required nil) (stream nil) (store (ensure-store)))
+  "Search the Local Verified Passage Store (< 1 ms, offline) using:
+  1. Exact topic-slug lookup
+  2. IDF-weighted inverted keyword index (rare subject words outweigh generic ones)
+  3. Optional LLM REQUIRED main-subject gate (skips passages lacking the main subject)
+  4. Hybrid semantic vector fusion."
+  (let* ((q-slug    (canonical-passage-slug query))
+         (q-toks    (passage-tokens query))
+         (req-toks  (when (and required (plusp (length required)))
+                      (passage-tokens required)))
+         (total-docs (max 1 (passage-count store)))
+         (tok-df    (make-hash-table :test #'equal))
+         (kw-hits   (make-hash-table :test #'equal))
+         (idf-hits  (make-hash-table :test #'equal))
+         (vec-hits  (make-hash-table :test #'equal))
          (all-slugs (make-hash-table :test #'equal))
-         (scored   '()))
+         (scored    '()))
     (with-store-txn (store :read-only t)
       ;; 1. Exact slug hit gets a big boost
       (when (plusp (length q-slug))
         (let ((exact (store-get-passage q-slug store)))
           (when exact
             (setf (gethash q-slug kw-hits) (+ 100 (length q-toks))
+                  (gethash q-slug idf-hits) 100.0
                   (gethash q-slug all-slugs) t))))
-      ;; 2. Inverted keyword index scan
+      ;; 2. Inverted keyword index scan + document-frequency (DF) counting for IDF
       (when q-toks
-        (etypecase store
-          (memory-store
-           (dolist (tok q-toks)
-             (dolist (slug (gethash tok (memory-store-passage-tok store)))
-               (incf (gethash slug kw-hits 0) 10)
-               (setf (gethash slug all-slugs) t))))
-          (lmdb-store
-           (let ((txn (lmdb-store-active-txn store))
-                 (tdbi (lmdb-store-dbi-passage-tok store)))
+        (let ((tok-slugs (make-hash-table :test #'equal)))
+          (etypecase store
+            (memory-store
              (dolist (tok q-toks)
-               (let* ((prefix (make-passage-tok-prefix tok))
-                      (plen (length prefix)))
-                 (lmdb-map-prefix-bytes
-                  txn tdbi prefix
-                  (lambda (k _v)
-                    (declare (ignore _v))
-                    (let ((slug (sb-ext:octets-to-string
-                                 (subseq k plen) :external-format :utf-8)))
-                      (incf (gethash slug kw-hits 0) 10)
-                      (setf (gethash slug all-slugs) t))))))))))
-      ;; 2b. Hybrid semantic vector fusion (only strong semantic hits >= 35/100!)
-      (when q-toks
-        (dolist (pair (query-passage-vectors (format nil "~{~A~^ ~}" q-toks) :limit (* limit 2)))
-          (let ((vslug (car pair))
-                (vscore (cdr pair)))
-            (when (and (stringp vslug) (numberp vscore) (>= vscore 35))
-              (setf (gethash vslug vec-hits) vscore
-                    (gethash vslug all-slugs) t)))))
-      ;; 3. Materialize & rank inside the same read-only transaction
-      (maphash
-       (lambda (slug _present)
-         (declare (ignore _present))
-         (let ((p (store-get-passage slug store)))
-           (when p
-             (let* ((kw-score (gethash slug kw-hits 0))
-                    (v-score  (gethash slug vec-hits 0))
-                    (title-toks (passage-tokens (getf p :title)))
-                    (title-hits (count-if (lambda (t1) (member t1 title-toks :test #'string=))
-                                          q-toks))
-                    (min-needed (if (<= (length q-toks) 1) 1 (ceiling (length q-toks) 2)))
-                    (matched-toks (floor kw-score 10)))
-               (when (or (>= kw-score 100)
-                         (>= matched-toks min-needed)
-                         (>= v-score 35))
-                 (push (cons (+ kw-score
-                                (floor (* v-score 4) 5)
-                                (* title-hits 15)
-                                (floor (getf p :trust 0) 10))
-                             p)
-                       scored))))))
-       all-slugs))
+               (let ((slugs (gethash tok (memory-store-passage-tok store))))
+                 (setf (gethash tok tok-slugs) slugs
+                       (gethash tok tok-df) (length slugs)))))
+            (lmdb-store
+             (let ((txn (lmdb-store-active-txn store))
+                   (tdbi (lmdb-store-dbi-passage-tok store)))
+               (dolist (tok q-toks)
+                 (let* ((prefix (make-passage-tok-prefix tok))
+                        (plen (length prefix))
+                        (slugs '()))
+                   (lmdb-map-prefix-bytes
+                    txn tdbi prefix
+                    (lambda (k _v)
+                      (declare (ignore _v))
+                      (push (sb-ext:octets-to-string
+                             (subseq k plen) :external-format :utf-8)
+                            slugs)))
+                   (setf (gethash tok tok-slugs) slugs
+                         (gethash tok tok-df) (length slugs)))))))
+          ;; Compute IDF weight per token: rare subject words score much higher than common words
+          (dolist (tok q-toks)
+            (let* ((df (gethash tok tok-df 0))
+                   (idf (log (/ (+ total-docs 1.0) (+ df 1.0)))))
+              (dolist (slug (gethash tok tok-slugs))
+                (incf (gethash slug kw-hits 0) 10)
+                (incf (gethash slug idf-hits 0.0) (* 10.0 (max 0.2 idf)))
+                (setf (gethash slug all-slugs) t))))))
+      ;; 2b. IDF Anchor Guard: if no explicit REQUIRED was given and ALL query tokens
+      ;;     are missing except very common words (>25% of corpus), skip false hits.
+      (let* ((rarest-tok (when q-toks
+                           (first (sort (copy-list q-toks) #'<
+                                        :key (lambda (tk) (gethash tk tok-df 0))))))
+             (rarest-df  (if rarest-tok (gethash rarest-tok tok-df 0) 0)))
+        ;; 2c. Hybrid semantic vector fusion (only strong semantic hits >= 35/100)
+        (when q-toks
+          (dolist (pair (query-passage-vectors (format nil "~{~A~^ ~}" q-toks) :limit (* limit 2)))
+            (let ((vslug (car pair))
+                  (vscore (cdr pair)))
+              (when (and (stringp vslug) (numberp vscore) (>= vscore 35))
+                (setf (gethash vslug vec-hits) vscore
+                      (gethash vslug all-slugs) t)))))
+        ;; 3. Materialize, enforce main-subject gate, and rank
+        (maphash
+         (lambda (slug _present)
+           (declare (ignore _present))
+           (let ((p (store-get-passage slug store)))
+             (when (and p (passage-contains-subject-p p req-toks))
+               ;; If no explicit req-toks and total-docs >= 10 and rarest token has DF=0,
+               ;; require a strong vector match (>= 45) rather than common-word overlap.
+               (let* ((kw-score (gethash slug kw-hits 0))
+                      (idf-sc   (round (gethash slug idf-hits 0.0)))
+                      (v-score  (gethash slug vec-hits 0))
+                      (title-toks (passage-tokens (getf p :title)))
+                      (title-hits (count-if (lambda (t1) (member t1 title-toks :test #'string=))
+                                            q-toks))
+                      (min-needed (if (<= (length q-toks) 1) 1 (ceiling (length q-toks) 2)))
+                      (matched-toks (floor kw-score 10))
+                      (missing-anchor-p (and (null req-toks)
+                                             (>= total-docs 10)
+                                             (zerop rarest-df)
+                                             (< v-score 45))))
+                 (when (and (not missing-anchor-p)
+                            (or (>= kw-score 100)
+                                (>= matched-toks min-needed)
+                                (>= v-score 35)))
+                   (push (cons (+ idf-sc
+                                  (floor (* v-score 4) 5)
+                                  (* title-hits 15)
+                                  (floor (getf p :trust 0) 10))
+                               p)
+                         scored))))))
+         all-slugs)))
     (setf scored (sort scored #'> :key #'car))
     (let ((results (mapcar #'cdr (subseq scored 0 (min limit (length scored))))))
       (when stream

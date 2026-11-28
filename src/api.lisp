@@ -409,6 +409,7 @@ Returns a list of (entity-id :types (...) :description ...)."
                         (*package* *sot-package*))
                     (read-from-string output))))
          (intent (or (getf plist :intent) :fact))
+         (main-subj (or (getf plist :main-subject) (getf plist :topic)))
          (topic  (or (getf plist :topic) english-question))
          (s      (getf plist :subject))
          (p      (getf plist :predicate))
@@ -417,8 +418,8 @@ Returns a list of (entity-id :types (...) :description ...)."
     (case intent
       (:explain
        (when stream
-         (format stream "~&[Router] Intent=EXPLAIN (topic: ~S)~%" topic))
-       (let ((local-passages (lookup topic :limit 2 :stream nil)))
+         (format stream "~&[Router] Intent=EXPLAIN (subject: ~S, topic: ~S)~%" main-subj topic))
+       (let ((local-passages (lookup topic :required main-subj :limit 2 :stream nil)))
          (if local-passages
              (progn
                (when stream
