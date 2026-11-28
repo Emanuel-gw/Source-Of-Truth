@@ -21,8 +21,10 @@
     "OF" "IN" "ON" "AT" "TO" "FOR" "WITH" "BY" "FROM" "AS" "INTO" "ABOUT"
     "AND" "OR" "NOT" "BUT" "IF" "THAT" "THIS" "THESE" "THOSE" "IT" "ITS"
     "WHAT" "WHO" "WHERE" "WHEN" "WHY" "HOW" "DO" "DOES" "DID" "CAN" "COULD"
-    "EXPLAIN" "DEFINE" "TELL" "ME" "PLEASE" "MEAN" "MEANS" "DEFINITION")
-  "Common English/query words excluded from the passage keyword index.")
+    "EXPLAIN" "DEFINE" "DESCRIBE" "TELL" "ME" "PLEASE" "MEAN" "MEANS" "DEFINITION"
+    "MAKE" "GIVE" "FULL" "EXACT" "STEP" "STEPS" "GUIDE" "SHOW" "LIST" "GET"
+    "WAYS" "USE" "USING" "SOLUTIONS" "SOLUTION" "TREATMENT" "TREATMENTS" "RECIPE")
+  "Common English/instructional words excluded from the passage keyword index.")
 
 (defun passage-tokens (text)
   "Extract unique uppercase alphanumeric index tokens (>= 2 chars, non-stopword)
@@ -294,24 +296,28 @@ Updates both the primary passage store and the inverted keyword index."
 
 (defun lookup (query &key (limit 3) (stream nil) (store (ensure-store)))
   "Search the Local Verified Passage Store (< 1 ms, offline) by exact topic
-slug or keyword overlap. Uses a single read-only LMDB transaction."
-  (let* ((q-slug (canonical-passage-slug query))
-         (q-toks (passage-tokens query))
-         (hits   (make-hash-table :test #'equal))
-         (scored '()))
+slug, keyword overlap, and hybrid semantic vectors. Uses a single read-only LMDB txn."
+  (let* ((q-slug   (canonical-passage-slug query))
+         (q-toks   (passage-tokens query))
+         (kw-hits  (make-hash-table :test #'equal))
+         (vec-hits (make-hash-table :test #'equal))
+         (all-slugs (make-hash-table :test #'equal))
+         (scored   '()))
     (with-store-txn (store :read-only t)
       ;; 1. Exact slug hit gets a big boost
       (when (plusp (length q-slug))
         (let ((exact (store-get-passage q-slug store)))
           (when exact
-            (setf (gethash q-slug hits) (+ 100 (length q-toks))))))
+            (setf (gethash q-slug kw-hits) (+ 100 (length q-toks))
+                  (gethash q-slug all-slugs) t))))
       ;; 2. Inverted keyword index scan
       (when q-toks
         (etypecase store
           (memory-store
            (dolist (tok q-toks)
              (dolist (slug (gethash tok (memory-store-passage-tok store)))
-               (incf (gethash slug hits 0) 10))))
+               (incf (gethash slug kw-hits 0) 10)
+               (setf (gethash slug all-slugs) t))))
           (lmdb-store
            (let ((txn (lmdb-store-active-txn store))
                  (tdbi (lmdb-store-dbi-passage-tok store)))
@@ -324,30 +330,39 @@ slug or keyword overlap. Uses a single read-only LMDB transaction."
                     (declare (ignore _v))
                     (let ((slug (sb-ext:octets-to-string
                                  (subseq k plen) :external-format :utf-8)))
-                      (incf (gethash slug hits 0) 10))))))))))
-      ;; 2b. Hybrid semantic vector fusion (matches synonyms, stems & paraphrases!)
-      (dolist (pair (query-passage-vectors query :limit (* limit 2)))
-        (let ((vslug (car pair))
-              (vscore (cdr pair)))
-          (when (and (stringp vslug) (numberp vscore) (>= vscore 18))
-            ;; Boost score by semantic cosine similarity (0..100 -> +18..+80)
-            (incf (gethash vslug hits 0) (max 18 (floor (* vscore 4) 5))))))
+                      (incf (gethash slug kw-hits 0) 10)
+                      (setf (gethash slug all-slugs) t))))))))))
+      ;; 2b. Hybrid semantic vector fusion (only strong semantic hits >= 35/100!)
+      (when q-toks
+        (dolist (pair (query-passage-vectors (format nil "~{~A~^ ~}" q-toks) :limit (* limit 2)))
+          (let ((vslug (car pair))
+                (vscore (cdr pair)))
+            (when (and (stringp vslug) (numberp vscore) (>= vscore 35))
+              (setf (gethash vslug vec-hits) vscore
+                    (gethash vslug all-slugs) t)))))
       ;; 3. Materialize & rank inside the same read-only transaction
       (maphash
-       (lambda (slug kw-score)
+       (lambda (slug _present)
+         (declare (ignore _present))
          (let ((p (store-get-passage slug store)))
            (when p
-             (let* ((title-toks (passage-tokens (getf p :title)))
+             (let* ((kw-score (gethash slug kw-hits 0))
+                    (v-score  (gethash slug vec-hits 0))
+                    (title-toks (passage-tokens (getf p :title)))
                     (title-hits (count-if (lambda (t1) (member t1 title-toks :test #'string=))
                                           q-toks))
                     (min-needed (if (<= (length q-toks) 1) 1 (ceiling (length q-toks) 2)))
                     (matched-toks (floor kw-score 10)))
-               (when (or (>= kw-score 18) (>= matched-toks min-needed))
-                 (push (cons (+ kw-score (* title-hits 15)
+               (when (or (>= kw-score 100)
+                         (>= matched-toks min-needed)
+                         (>= v-score 35))
+                 (push (cons (+ kw-score
+                                (floor (* v-score 4) 5)
+                                (* title-hits 15)
                                 (floor (getf p :trust 0) 10))
                              p)
                        scored))))))
-       hits))
+       all-slugs))
     (setf scored (sort scored #'> :key #'car))
     (let ((results (mapcar #'cdr (subseq scored 0 (min limit (length scored))))))
       (when stream
