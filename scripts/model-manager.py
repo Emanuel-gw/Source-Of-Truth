@@ -165,8 +165,10 @@ def main():
     elif args[0] == "current":
         print(get_active_model())
     elif args[0] == "switch" and len(args) >= 2:
-        res = switch_model(" ".join(args[1:]))
-        if "--json" in args:
+        json_mode = "--json" in args
+        clean_args = [a for a in args[1:] if a != "--json"]
+        res = switch_model(" ".join(clean_args))
+        if json_mode:
             print(json.dumps(res))
         elif res["ok"]:
             print(f"[Model] Switched local llama-server to {res['active']} ({res['size_gb']} GB) — ONLINE.")
