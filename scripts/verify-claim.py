@@ -1191,11 +1191,15 @@ def compute_consensus(claim: str, thought: str, per_source: list[dict], evidence
     }
 
 
-def synthesize_guide_markdown(claim: str, thought: str, evidence: list[dict]) -> dict:
+def _emit_event(stream_mode: bool, obj: dict):
+    if stream_mode:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def synthesize_guide_markdown(claim: str, thought: str, evidence: list[dict], stream_mode: bool = False) -> dict:
     """Clean Markdown Guide / Explanation synthesis OUTSIDE JSON-schema constraints.
-    Allows even a 3B (and especially a 7B/8B) model to write a rich, structured,
-    step-by-step guide with headings, bullet points, and numbered steps grounded
-    in the fetched plain-text sources."""
+    Supports live token-by-token streaming when STREAM_MODE=True."""
+    _emit_event(stream_mode, {"type": "status", "message": "Enriching deep source pages..."})
     evidence = enrich_guide_evidence(evidence)
     ranked_ev = sorted(evidence, key=lambda e: (not _is_deep_article_url(e.get("url", "")), not e["verified"], -e["trust"]))
     blocks = []
@@ -1208,6 +1212,24 @@ def synthesize_guide_markdown(claim: str, thought: str, evidence: list[dict]) ->
             f"Text: {snippet}"
         )
     evidence_text = "\n\n".join(blocks)
+
+    per_source = [
+        {
+            "domain": ev["domain"],
+            "verified": ev["verified"],
+            "trust": ev["trust"],
+            "url": ev["url"],
+            "title": ev["title"],
+            "verdict": "ANSWERED" if ev["text"] else "UNCERTAIN",
+            "valid_from": None,
+            "valid_to": None,
+            "evidence_quote": "",
+            "summary": "",
+        }
+        for ev in evidence
+    ]
+    _emit_event(stream_mode, {"type": "sources", "sources": per_source})
+    _emit_event(stream_mode, {"type": "status", "message": "Generating Markdown guide..."})
 
     system_prompt = (
         "You are a stateless research and guide writer with NO memory. "
@@ -1232,8 +1254,10 @@ def synthesize_guide_markdown(claim: str, thought: str, evidence: list[dict]) ->
         "temperature": 0.2,
         "repeat_penalty": 1.12,
         "max_tokens": 900,
+        "stream": bool(stream_mode),
     }).encode("utf-8")
 
+    md = ""
     try:
         req = urllib.request.Request(
             f"{LLM_BASE}/v1/chat/completions",
@@ -1241,30 +1265,34 @@ def synthesize_guide_markdown(claim: str, thought: str, evidence: list[dict]) ->
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=600) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        md = (data["choices"][0]["message"]["content"] or "").strip()
+            if stream_mode:
+                chunks = []
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if body == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(body)
+                        delta = (evt.get("choices") or [{}])[0].get("delta", {}).get("content") or ""
+                        if delta:
+                            chunks.append(delta)
+                            _emit_event(True, {"type": "token", "text": delta})
+                    except Exception:
+                        continue
+                md = "".join(chunks).strip()
+            else:
+                data = json.loads(resp.read().decode("utf-8"))
+                md = (data["choices"][0]["message"]["content"] or "").strip()
     except Exception:
         md = ""
 
-    per_source = [
-        {
-            "domain": ev["domain"],
-            "verified": ev["verified"],
-            "trust": ev["trust"],
-            "url": ev["url"],
-            "title": ev["title"],
-            "verdict": "ANSWERED" if ev["text"] else "UNCERTAIN",
-            "valid_from": None,
-            "valid_to": None,
-            "evidence_quote": "",
-            "summary": md,
-        }
-        for ev in evidence
-    ]
+    for s in per_source:
+        s["summary"] = md
     verified_count = sum(1 for s in per_source if s["verified"])
     unverified_count = len(per_source) - verified_count
-    # Pick highest-trust deep article as primary display reference, while honestly
-    # labeling multi-source guide synthesis as LLM_SYNTHESIS (trust=40) or AGREED
     deep_ver = [s for s in per_source if s["verified"] and _is_deep_article_url(s["url"])]
     primary = deep_ver[0] if deep_ver else per_source[0]
 
@@ -1289,26 +1317,41 @@ def synthesize_guide_markdown(claim: str, thought: str, evidence: list[dict]) ->
     }
 
 
-def verify_claim(claim: str) -> dict:
+def verify_claim(claim: str, stream_mode: bool = False) -> dict:
     trusted = load_trusted_sources()
+    _emit_event(stream_mode, {"type": "status", "message": "Checking local LLM server..."})
     ensure_llm_server()
 
     # Step 1: Stateless Reasoning / Query Decomposition
+    _emit_event(stream_mode, {"type": "status", "message": "Planning search sub-queries..."})
     thought, sub_queries = plan_research_queries(claim)
+    _emit_event(stream_mode, {"type": "reasoning", "thought": thought, "sub_queries": sub_queries})
 
     # Step 2: Gather 3-5 distinct domains across Verified + Safe Unverified fallback
+    _emit_event(stream_mode, {"type": "status", "message": f"Searching verified & web sources for: {', '.join(sub_queries)}..."})
     evidence = gather_multi_source_evidence(claim, sub_queries, trusted)
     if not evidence:
-        # Step 4: Quarantined [LLM-ONLY] fallback (trust=20, verified_backed=False)
-        return fallback_llm_only(claim, thought)
+        _emit_event(stream_mode, {"type": "status", "message": "No web sources found — using quarantined [LLM-ONLY] fallback..."})
+        res = fallback_llm_only(claim, thought)
+        _emit_event(stream_mode, {"type": "done", "result": res})
+        return res
 
     # Step 3a: Clean Markdown Guide synthesis (outside JSON) for GUIDE / EXPLAIN queries
     if is_guide_query(claim):
-        return synthesize_guide_markdown(claim, thought, evidence)
+        res = synthesize_guide_markdown(claim, thought, evidence, stream_mode=stream_mode)
+        _emit_event(stream_mode, {"type": "done", "result": res})
+        return res
 
     # Step 3b: Strict JSON-schema Multi-source Fact Verification + Grounded Consensus
+    _emit_event(stream_mode, {"type": "sources", "sources": [
+        {"domain": e["domain"], "verified": e["verified"], "trust": e["trust"], "url": e["url"], "verdict": "..."}
+        for e in evidence
+    ]})
+    _emit_event(stream_mode, {"type": "status", "message": f"Evaluating {len(evidence)} sources for consensus..."})
     per_source, meta = evaluate_multi_source(claim, thought, evidence)
-    return compute_consensus(claim, thought, per_source, evidence, meta, multi_hop=(len(sub_queries) > 1))
+    res = compute_consensus(claim, thought, per_source, evidence, meta, multi_hop=(len(sub_queries) > 1))
+    _emit_event(stream_mode, {"type": "done", "result": res})
+    return res
 
 
 def to_lisp_str(s: str) -> str:
@@ -1375,14 +1418,20 @@ def format_sexp(res: dict) -> str:
 def main():
     args = sys.argv[1:]
     sexp_mode = False
+    stream_mode = False
     if "--sexp" in args:
         sexp_mode = True
         args = [a for a in args if a != "--sexp"]
+    if "--stream" in args:
+        stream_mode = True
+        args = [a for a in args if a != "--stream"]
     if not args:
-        print(json.dumps({"error": "Usage: verify-claim.py [--sexp] <claim>"}))
+        print(json.dumps({"error": "Usage: verify-claim.py [--sexp|--stream] <claim>"}))
         sys.exit(1)
     claim = " ".join(args).strip()
-    result = verify_claim(claim)
+    result = verify_claim(claim, stream_mode=stream_mode)
+    if stream_mode:
+        return
     if sexp_mode:
         print(format_sexp(result))
     else:

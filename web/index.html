@@ -673,6 +673,31 @@
     document.getElementById("lib-filter").addEventListener("input", renderLibraryList);
     document.getElementById("lib-refresh").addEventListener("click", loadLibrary);
 
+    function renderSourceCardsHtml(sources) {
+      if (!sources || !sources.length) return "";
+      const cards = sources.map(s => {
+        const href = safeHref(s.url);
+        const badge = s.verified
+          ? `<span class="pill ok" style="padding:2px 7px;font-size:0.68rem;">VERIFIED</span>`
+          : `<span class="pill warn" style="padding:2px 7px;font-size:0.68rem;">UNVERIFIED</span>`;
+        const tag = href ? `a href="${esc(href)}" target="_blank" rel="noopener noreferrer"` : "div";
+        const endTag = href ? "a" : "div";
+        return `
+          <${tag} class="source-card">
+            <div class="source-top">
+              <span class="source-domain">${esc(s.domain)}</span>
+              ${badge}
+            </div>
+            <div class="source-sub">
+              <span>trust=${s.trust || 0}</span>
+              <span>${esc(s.verdict || "")}</span>
+            </div>
+          </${endTag}>
+        `;
+      });
+      return `<div class="sources-grid">${cards.join("")}</div>`;
+    }
+
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const rawText = input.value.trim();
@@ -689,30 +714,104 @@
       input.value = "";
       sendBtn.disabled = true;
 
-      const loading = document.createElement("div");
-      loading.className = "msg bot";
-      loading.innerHTML = `<span class="pill warn">Searching local LMDB &amp; multi-source consensus…</span>`;
-      searchView.appendChild(loading);
+      // Live streaming card
+      const card = document.createElement("div");
+      card.className = "msg bot";
+      card.innerHTML = `
+        <div class="card-header">
+          <div class="badges" data-role="badges"><span class="pill warn">Starting search…</span></div>
+          <div class="meta-right" data-role="meta"></div>
+        </div>
+        <div class="summary-text" data-role="summary"></div>
+        <div data-role="quote"></div>
+        <div data-role="reasoning"></div>
+        <div data-role="sources"></div>
+      `;
+      searchView.appendChild(card);
       searchView.parentElement.scrollTop = searchView.parentElement.scrollHeight;
 
+      const badgesEl = card.querySelector('[data-role="badges"]');
+      const metaEl = card.querySelector('[data-role="meta"]');
+      const summaryEl = card.querySelector('[data-role="summary"]');
+      const quoteEl = card.querySelector('[data-role="quote"]');
+      const reasoningEl = card.querySelector('[data-role="reasoning"]');
+      const sourcesEl = card.querySelector('[data-role="sources"]');
+      let streamedText = "";
+
       try {
-        const res = await fetch("/api/query", {
+        const res = await fetch("/api/query/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode: currentMode, input: queryToSend }),
         });
-        const data = await res.json();
-        loading.remove();
-        if (!data.ok) {
-          renderBotCard(`[Error ${res.status}] ${data.error}`, currentMode, 0);
-        } else {
-          lastTopic = rawText;
-          if (followupToggle.checked) clearCtxBtn.style.display = "inline";
-          renderBotCard(data.output, data.mode, data.elapsed_ms);
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({ error: res.statusText }));
+          card.remove();
+          renderBotCard(`[Error ${res.status}] ${errData.error}`, currentMode, 0);
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop();
+          for (const frame of frames) {
+            const line = frame.trim();
+            if (!line.startsWith("data:")) continue;
+            let evt;
+            try { evt = JSON.parse(line.slice(5).trim()); } catch { continue; }
+
+            if (evt.type === "status") {
+              badgesEl.innerHTML = `<span class="pill warn">${esc(evt.message)}</span>`;
+            } else if (evt.type === "reasoning" && evt.thought) {
+              reasoningEl.innerHTML = `<div class="reasoning-box"><b>Reasoning:</b> ${esc(evt.thought)}</div>`;
+            } else if (evt.type === "sources") {
+              sourcesEl.innerHTML = renderSourceCardsHtml(evt.sources);
+            } else if (evt.type === "token") {
+              streamedText += evt.text;
+              summaryEl.innerHTML = renderMarkdown(streamedText);
+              searchView.parentElement.scrollTop = searchView.parentElement.scrollHeight;
+            } else if (evt.type === "local") {
+              card.remove();
+              lastTopic = rawText;
+              if (followupToggle.checked) clearCtxBtn.style.display = "inline";
+              renderBotCard(evt.output, evt.mode || currentMode, evt.elapsed_ms || 0);
+            } else if (evt.type === "done" && evt.result) {
+              const r = evt.result;
+              lastTopic = rawText;
+              if (followupToggle.checked) clearCtxBtn.style.display = "inline";
+              const cons = r.consensus || "";
+              const pillCls = (cons === "AGREED" || cons === "MAJORITY") ? "ok"
+                : (cons === "LLM_SYNTHESIS" ? "purple" : (cons === "LLM_ONLY" ? "red" : "warn"));
+              badgesEl.innerHTML = `
+                <span class="pill ${pillCls}">${esc(r.verdict || "RESULT")}</span>
+                <span class="pill ${pillCls}">${esc(cons)} (${r.confidence || 0}%)</span>
+                <span class="pill">Primary: ${esc(r.source_domain || "none")} (trust=${r.trust_score || 0})</span>
+              `;
+              metaEl.textContent = `${evt.elapsed_ms || 0} ms`;
+              summaryEl.innerHTML = renderMarkdown(r.summary || streamedText);
+              if (r.evidence_quote) {
+                quoteEl.innerHTML = `<div class="quote-box">“${esc(r.evidence_quote)}”</div>`;
+              }
+              if (r.thought) {
+                reasoningEl.innerHTML = `<div class="reasoning-box"><b>Reasoning:</b> ${esc(r.thought)}</div>`;
+              }
+              if (r.sources && r.sources.length) {
+                sourcesEl.innerHTML = renderSourceCardsHtml(r.sources);
+              }
+              searchView.parentElement.scrollTop = searchView.parentElement.scrollHeight;
+            } else if (evt.type === "error") {
+              badgesEl.innerHTML = `<span class="pill red">Error: ${esc(evt.error)}</span>`;
+            }
+          }
         }
       } catch (err) {
-        loading.remove();
-        renderBotCard(`Network error: ${err}`, currentMode, 0);
+        badgesEl.innerHTML = `<span class="pill red">Network error: ${esc(err)}</span>`;
       } finally {
         sendBtn.disabled = false;
         input.focus();

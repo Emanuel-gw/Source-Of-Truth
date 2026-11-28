@@ -214,9 +214,10 @@ def make_handler(worker: SotWorker, allow_model_switch: bool = False):
                 except Exception as e:
                     self.send_json(500, {"ok": False, "error": str(e)})
                 return
-            if self.path != "/api/query":
+            if self.path not in ("/api/query", "/api/query/stream"):
                 self.send_json(404, {"ok": False, "error": "Not found"})
                 return
+            is_stream = (self.path == "/api/query/stream")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -258,20 +259,119 @@ def make_handler(worker: SotWorker, allow_model_switch: bool = False):
 
             verb = ALLOWED_MODES[mode]
             t0 = time.perf_counter()
-            try:
-                output = worker.run(f"{verb} {text}")
-            except Exception as e:
-                self.send_json(500, {"ok": False, "error": str(e)})
-                return
-            elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-            self.send_json(200, {
-                "ok": True,
-                "mode": mode,
-                "input": text,
-                "output": output,
-                "elapsed_ms": elapsed_ms,
-            })
+            if not is_stream:
+                try:
+                    output = worker.run(f"{verb} {text}")
+                except Exception as e:
+                    self.send_json(500, {"ok": False, "error": str(e)})
+                    return
+                elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+                self.send_json(200, {
+                    "ok": True,
+                    "mode": mode,
+                    "input": text,
+                    "output": output,
+                    "elapsed_ms": elapsed_ms,
+                })
+                return
+
+            # SSE streaming path (/api/query/stream)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def sse_send(obj: dict):
+                try:
+                    chunk = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except Exception:
+                    pass
+
+            # Local-only modes run immediately through SBCL worker
+            if mode not in ("smart", "online", "verify", "define", "about"):
+                try:
+                    output = worker.run(f"{verb} {text}")
+                    sse_send({"type": "local", "mode": mode, "output": output,
+                              "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})
+                except Exception as e:
+                    sse_send({"type": "error", "error": str(e)})
+                return
+
+            # For smart/define/about: check local LMDB & local passages FIRST (<1ms)
+            if mode in ("smart", "define", "about"):
+                if mode in ("define", "about"):
+                    loc = worker.run(f"lookup {text}")
+                    if loc and not loc.startswith("No local verified passages"):
+                        sse_send({"type": "local", "mode": mode, "output": loc,
+                                  "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})
+                        return
+                else:
+                    sse_send({"type": "status", "message": "Routing query (local LMDB / Passages / Online)..."})
+                    try:
+                        tr_out = subprocess.check_output(
+                            ["python3", os.path.join(ROOT_DIR, "scripts", "translate-query.py"), text],
+                            cwd=ROOT_DIR, text=True, timeout=60,
+                        ).strip()
+                    except Exception:
+                        tr_out = ""
+                    intent_m = re.search(r":INTENT\s+:(\w+)", tr_out)
+                    topic_m = re.search(r':TOPIC\s+"((?:\\.|[^"\\])*)"', tr_out)
+                    subj_m = re.search(r':SUBJECT\s+"((?:\\.|[^"\\])*)"', tr_out)
+                    pred_m = re.search(r':PREDICATE\s+"((?:\\.|[^"\\])*)"', tr_out)
+                    obj_m = re.search(r':OBJECT\s+"((?:\\.|[^"\\])*)"', tr_out)
+                    at_m = re.search(r":AT\s+(\d+)", tr_out)
+                    intent = intent_m.group(1) if intent_m else "FACT"
+                    topic = topic_m.group(1) if topic_m else text
+                    pred = pred_m.group(1) if pred_m else "UNKNOWN"
+                    if intent != "EXPLAIN" and pred != "UNKNOWN" and subj_m and obj_m:
+                        q_cmd = f"ask {subj_m.group(1)} {pred} {obj_m.group(1)}"
+                        if at_m:
+                            q_cmd += f" at {at_m.group(1)}"
+                        loc = worker.run(q_cmd)
+                        if loc and loc.strip().upper() != "NIL":
+                            out_txt = f"[Router] Intent={intent} -> ({subj_m.group(1)} {pred} {obj_m.group(1)})\n[Local Source of Truth] Verified locally:\n{loc}"
+                            sse_send({"type": "local", "mode": mode, "output": out_txt,
+                                      "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})
+                            return
+                    # Check local Verified Passages before going online
+                    loc_p = worker.run(f"lookup {topic}")
+                    if loc_p and not loc_p.startswith("No local verified passages"):
+                        sse_send({"type": "local", "mode": mode, "output": loc_p,
+                                  "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})
+                        return
+
+            # Stream live from scripts/verify-claim.py --stream without blocking SotWorker.lock!
+            vproc = subprocess.Popen(
+                ["python3", os.path.join(ROOT_DIR, "scripts", "verify-claim.py"), "--stream", text],
+                cwd=ROOT_DIR,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            try:
+                for line in vproc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        evt = json.loads(line)
+                        if evt.get("type") == "done":
+                            evt["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                        sse_send(evt)
+                    except Exception:
+                        continue
+            finally:
+                if vproc.poll() is None:
+                    vproc.terminate()
+                try:
+                    vproc.wait(timeout=3)
+                except Exception:
+                    vproc.kill()
 
     return SotHandler
 
