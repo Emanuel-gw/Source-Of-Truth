@@ -30,7 +30,6 @@
   (format t "  define <anything> [save]         VERB + EVERYTHING ELSE: local passage -> multi-source online (+ optional 'save')~%")
   (format t "  about <anything> / lookup <q>    Search local Verified Passage Store (<1ms, offline)~%")
   (format t "  note <topic> :: <text>           Store a multi-sentence verified note/passage locally~%")
-  (format t "  ingest [path] [trust N] [triples] Ingest PDFs/Markdown/txt from library/ into Verified Passages~%")
   (format t "  passages / forget-note <topic>   List or delete stored local passages~%")
   (format t "  online <claim> / verify <claim>  Force live multi-source consensus (+ optional 'apply'/'save')~%")
   (format t "  ask <query> [at <year>]          Direct local LMDB query (<1ms, optional historical :at)~%")
@@ -159,7 +158,7 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand (capped to avoid E2B
                 (format t "    ~A~%" (format-triple-human f)))))))))
 
 (defparameter *shell-write-commands*
-  '("tell" "assign" "forget" "note" "ingest" "forget-note"
+  '("tell" "assign" "forget" "note" "forget-note"
     "rule" "except" "forbid" "learn" "resolve" "save" "load" "backup" "restore")
   "Commands blocked when HANDLE-SHELL-COMMAND runs with :READ-ONLY T.")
 
@@ -239,30 +238,6 @@ When :READ-ONLY T, all mutating verbs and :APPLY/:SAVE flags are rejected."
              (if (forget-passage rest)
                  (format t "~&Deleted passage ~S.~%" rest)
                  (format t "~&No passage found for ~S.~%" rest))))
-        ((string-equal cmd "ingest")
-         (let* ((toks (tokenize-string rest))
-                (path "library/")
-                (src nil)
-                (trust-val 95)
-                (triples-p nil)
-                (i 0))
-           (when (and toks
-                      (not (member (first toks) '("TRUST" "SOURCE" "TRIPLES") :test #'string-equal)))
-             (setf path (first toks) i 1))
-           (loop while (< i (length toks)) do
-                 (let ((tk (nth i toks)))
-                   (cond
-                     ((and (string-equal tk "TRUST") (< (1+ i) (length toks)))
-                      (setf trust-val (parse-integer (nth (1+ i) toks))
-                            i (+ i 2)))
-                     ((and (string-equal tk "SOURCE") (< (1+ i) (length toks)))
-                      (setf src (nth (1+ i) toks)
-                            i (+ i 2)))
-                     ((string-equal tk "TRIPLES")
-                      (setf triples-p t
-                            i (1+ i)))
-                     (t (incf i)))))
-           (ingest path :source src :trust trust-val :extract-triples triples-p :stream t)))
         ((string-equal cmd "ask")
          (multiple-value-bind (q at) (parse-shell-at rest)
            (print-shell-ask-result (ask q :at at))))

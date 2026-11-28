@@ -259,7 +259,7 @@
       <h1>Source of Truth · AI Search</h1>
       <div class="tabs">
         <button class="tab-btn active" id="tab-search">AI Search</button>
-        <button class="tab-btn" id="tab-library">Personal Library</button>
+        <button class="tab-btn" id="tab-library">Saved Notes</button>
       </div>
     </div>
     <div class="status-row">
@@ -654,7 +654,7 @@
       const parsed = parseBotOutput(cachedLibraryRaw);
       const items = parsed.passages.filter(p => !q || (p.title + " " + p.text + " " + p.source).toLowerCase().includes(q));
       if (!items.length) {
-        container.innerHTML = `<div class="lib-card"><div class="lib-text" style="color:var(--muted);">No local passages found yet. Drop PDFs/Markdown into <code>library/</code> and run <code>ingest</code> in <code>./sot</code>, or run <code>define &lt;topic&gt; save</code>.</div></div>`;
+        container.innerHTML = `<div class="lib-card"><div class="lib-text" style="color:var(--muted);">No local passages saved yet. Use <code>note &lt;topic&gt; :: &lt;text&gt;</code> or <code>define &lt;topic&gt; save</code> in <code>./sot</code>.</div></div>`;
         return;
       }
       container.innerHTML = items.map(p => {

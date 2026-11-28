@@ -487,55 +487,6 @@ Returns a list of (entity-id :types (...) :description ...)."
                            (format stream "~&[Router] Not found in local DB -> verifying online via multi-source consensus...~%"))
                          (values (verify english-question :apply nil :stream stream) :online)))))))))))
 
-(defun ingest (path &key (source nil) (trust 95)
-                         (extract-triples nil) (stream t))
-  "V3 Personal Library Ingestion: chunk & index local PDFs, Markdown, and text
-files from PATH into the LMDB Verified Passage Store with exact file/page
-provenance, and optionally extract key (S P O) triples into LMDB."
-  (let* ((eff-path (or path "library/"))
-         (eff-trust (max 0 (min 100 trust)))
-         (cmd (append (list "python3" "scripts/ingest-library.py" "--sexp" eff-path
-                            "--trust" (princ-to-string eff-trust))
-                      (when source (list "--source" (princ-to-string source)))
-                      (when extract-triples (list "--extract-triples"))))
-         (output (uiop:run-program cmd :output :string :ignore-error-status nil))
-         (plist (with-standard-io-syntax
-                  (let ((*read-eval* nil)
-                        (*package* *sot-package*))
-                    (read-from-string output))))
-         (nfiles   (getf plist :files 0))
-         (passages (getf plist :passages))
-         (triples  (getf plist :triples))
-         (saved-p  0)
-         (saved-t  0))
-    (with-batch
-      (dolist (p passages)
-        (let ((src-kw (intern (string-upcase (getf p :source "LIBRARY")) :keyword))
-              (tr-val (max 0 (min 100 (getf p :trust eff-trust)))))
-          (trust src-kw tr-val)
-          (note (getf p :title) (getf p :text)
-                :title (getf p :title)
-                :source src-kw
-                :url (getf p :url "")
-                :trust tr-val
-                :verified t
-                :consensus :library
-                :confidence 100)
-          (incf saved-p)))
-      (dolist (tr triples)
-        (let ((src-kw (intern (string-upcase (getf tr :source "LIBRARY")) :keyword))
-              (tr-val (max 0 (min 100 (getf tr :trust eff-trust))))
-              (parsed (handler-case (parse-triple (getf tr :triple))
-                        (error () nil))))
-          (when parsed
-            (trust src-kw tr-val)
-            (tell parsed :source src-kw :disambiguate nil)
-            (incf saved-t)))))
-    (when stream
-      (format stream "~&[Personal Library] Ingested ~D file~:P -> ~D verified passage~:P~@[ + ~D triple~:P~] (trust=~D).~%"
-              nfiles saved-p (when (plusp saved-t) saved-t) eff-trust))
-    (values saved-p saved-t nfiles)))
-
 (defun define (topic &key (save nil) (stream t))
   "VERB + EVERYTHING ELSE concept/passage lookup:
   1. Checks the Local Verified Passage Store first (< 1 ms, offline).

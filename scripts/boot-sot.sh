@@ -109,10 +109,6 @@ if ! python3 -c 'import ctypes; ctypes.CDLL("liblmdb.so.0")' 2>/dev/null; then
   MISSING=1
 fi
 
-if ! command -v pdftotext >/dev/null 2>&1; then
-  echo "  [WARN] pdftotext not installed (PDF library ingestion disabled; install poppler-utils)"
-fi
-
 if [ ! -x "$ROOT_DIR/runner/bin/llama-server" ]; then
   echo "  [WARN] llama-server binary missing at $ROOT_DIR/runner/bin/llama-server"
 fi
