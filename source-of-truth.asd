@@ -7,8 +7,8 @@
 ;;;; ==========================================================================
 
 (defsystem "source-of-truth"
-  :description "A modular, LMDB-backed, self-maintaining symbolic Source of Truth."
-  :version "2.0.0"
+  :description "A modular, Dual-LMDB-backed, self-maintaining symbolic Source of Truth (v5.0)."
+  :version "5.0.0"
   :serial t
   :pathname "src"
   :components

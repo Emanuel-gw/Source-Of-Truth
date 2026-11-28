@@ -26,12 +26,33 @@
 ;;; Symbol Normalization & Tokenization
 ;;; --------------------------------------------------------------------------
 
+(defun parse-decimal-string-p (trimmed)
+  "Return T if TRIMMED is a pure decimal number string like \"1.65\" or \"-273.15\"
+(digits with a single decimal point, not a date like \"1879-03-14\" or \"1.2.3\")."
+  (let ((len (length trimmed))
+        (start 0)
+        (dot-count 0)
+        (digit-count 0))
+    (when (and (> len 1) (member (char trimmed 0) '(#\+ #\-)))
+      (setf start 1))
+    (and (< start len)
+         (loop for i from start below len
+               for ch = (char trimmed i)
+               always (cond
+                        ((digit-char-p ch) (incf digit-count) t)
+                        ((char= ch #\.) (incf dot-count) (<= dot-count 1))
+                        (t nil)))
+         (= dot-count 1)
+         (plusp digit-count))))
+
 (defun normalize-atom (x)
   "Normalize an atom into canonical form:
   - Numbers and keywords stay as-is.
   - Non-keyword symbols from any package are re-interned in SOURCE-OF-TRUTH.
-  - Strings representing integers parse as integers; other strings become symbols."
+  - Strings representing integers parse as integers; pure decimal strings parse
+    as double-float; other strings become symbols."
   (cond
+    ((typep x 'single-float) (parse-literal-decimal (format-canonical-number x)))
     ((numberp x) x)
     ((keywordp x) x)
     ((symbolp x)
@@ -40,9 +61,10 @@
      (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return #\( #\) #\, #\.) x)))
        (multiple-value-bind (int pos)
            (parse-integer trimmed :junk-allowed t)
-         (if (and int (= pos (length trimmed)))
-             int
-             (intern (string-upcase trimmed) *sot-package*)))))
+         (cond
+           ((and int (= pos (length trimmed))) int)
+           ((parse-decimal-string-p trimmed) (parse-literal-decimal trimmed))
+           (t (intern (string-upcase trimmed) *sot-package*))))))
     (t x)))
 
 (defun normalize-triple (triple)

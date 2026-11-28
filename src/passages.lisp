@@ -47,19 +47,17 @@ from TEXT."
       (flush))
     (nreverse tokens)))
 
-(defparameter +max-passage-slug-chars+ 180
-  "Safe max length for passage slugs well below LMDB's 511-byte key limit.")
+(defparameter +max-passage-slug-bytes+ 180
+  "Safe max UTF-8 byte length for passage slugs well below LMDB's 511-byte key limit.")
 
-(defparameter +max-passage-tok-chars+ 64
-  "Safe max length for indexed keyword tokens.")
+(defparameter +max-passage-tok-bytes+ 64
+  "Safe max UTF-8 byte length for indexed keyword tokens.")
 
-(defun clamp-key-str (str max-len)
-  "Clamp STR to MAX-LEN chars (appending a short deterministic hash if truncated)."
-  (if (<= (length str) max-len)
-      str
-      (format nil "~A-~8,'0X"
-              (subseq str 0 (- max-len 9))
-              (logand (sxhash str) #xFFFFFFFF))))
+(defun clamp-key-str (str max-bytes)
+  "Clamp STR to at most MAX-BYTES UTF-8 octets (appending a short deterministic
+hash if truncated), guaranteeing LMDB keys never exceed 511 bytes even with
+multi-byte CJK/emoji UTF-8 characters."
+  (clamp-utf8-key-str str max-bytes))
 
 (defun canonical-passage-slug (topic)
   "Normalize TOPIC string into a canonical uppercase hyphenated slug
@@ -71,17 +69,17 @@ safely bounded under LMDB's 511-byte key limit."
                                               (or topic ""))))))
     (if (zerop (length raw))
         ""
-        (clamp-key-str raw +max-passage-slug-chars+))))
+        (clamp-key-str raw +max-passage-slug-bytes+))))
 
 (defun make-passage-tok-key (tok slug)
   "Encode inverted index key as UTF-8 bytes: <TOKEN>\\0<SLUG> (guaranteed <= 511 bytes)."
-  (let ((ctok (clamp-key-str tok +max-passage-tok-chars+))
-        (cslug (clamp-key-str slug +max-passage-slug-chars+)))
+  (let ((ctok (clamp-key-str tok +max-passage-tok-bytes+))
+        (cslug (clamp-key-str slug +max-passage-slug-bytes+)))
     (str->octets (concatenate 'string ctok (string #\Null) cslug))))
 
 (defun make-passage-tok-prefix (tok)
   "Encode prefix <TOKEN>\\0 for scanning all passage slugs containing TOK."
-  (str->octets (concatenate 'string (clamp-key-str tok +max-passage-tok-chars+) (string #\Null))))
+  (str->octets (concatenate 'string (clamp-key-str tok +max-passage-tok-bytes+) (string #\Null))))
 
 (defun serialize-passage (plist)
   (str->octets
@@ -267,17 +265,20 @@ Updates both the primary passage store and the inverted keyword index."
            (remhash slug (memory-store-passages store))
            t)))
       (lmdb-store
-       (with-store-txn (store :read-only nil)
-         (let* ((txn (lmdb-store-active-txn store))
-                (pdbi (lmdb-store-dbi-passages store))
-                (skey (str->octets slug)))
-           (multiple-value-bind (old-bytes found-p)
-               (lmdb-get-bytes txn pdbi skey)
-             (when found-p
-               (store-delete-passage-tokens slug (deserialize-passage old-bytes) store)
-               (lmdb-del-bytes txn pdbi skey)
-               (sync-passage-vector-delete slug)
-               t))))))))
+       (let ((deleted-p
+               (with-store-txn (store :read-only nil)
+                 (let* ((txn (lmdb-store-active-txn store))
+                        (pdbi (lmdb-store-dbi-passages store))
+                        (skey (str->octets slug)))
+                   (multiple-value-bind (old-bytes found-p)
+                       (lmdb-get-bytes txn pdbi skey)
+                     (when found-p
+                       (store-delete-passage-tokens slug (deserialize-passage old-bytes) store)
+                       (lmdb-del-bytes txn pdbi skey)
+                       t))))))
+         (when deleted-p
+           (sync-passage-vector-delete slug)
+           t))))))
 
 (defun passage-count (&optional (store (ensure-store)))
   "O(1) count of stored Verified Passages."
@@ -354,6 +355,14 @@ Updates both the primary passage store and the inverted keyword index."
          (vec-hits  (make-hash-table :test #'equal))
          (all-slugs (make-hash-table :test #'equal))
          (scored    '()))
+    ;; Run optional semantic vector subprocess BEFORE opening the LMDB read txn!
+    (when q-toks
+      (dolist (pair (query-passage-vectors (format nil "~{~A~^ ~}" q-toks) :limit (* limit 2)))
+        (let ((vslug (car pair))
+              (vscore (cdr pair)))
+          (when (and (stringp vslug) (numberp vscore) (>= vscore 35))
+            (setf (gethash vslug vec-hits) vscore
+                  (gethash vslug all-slugs) t)))))
     (with-store-txn (store :read-only t)
       ;; 1. Exact slug hit gets a big boost
       (when (plusp (length q-slug))
@@ -401,14 +410,6 @@ Updates both the primary passage store and the inverted keyword index."
                            (first (sort (copy-list q-toks) #'<
                                         :key (lambda (tk) (gethash tk tok-df 0))))))
              (rarest-df  (if rarest-tok (gethash rarest-tok tok-df 0) 0)))
-        ;; 2c. Hybrid semantic vector fusion (only strong semantic hits >= 35/100)
-        (when q-toks
-          (dolist (pair (query-passage-vectors (format nil "~{~A~^ ~}" q-toks) :limit (* limit 2)))
-            (let ((vslug (car pair))
-                  (vscore (cdr pair)))
-              (when (and (stringp vslug) (numberp vscore) (>= vscore 35))
-                (setf (gethash vslug vec-hits) vscore
-                      (gethash vslug all-slugs) t)))))
         ;; 3. Materialize, enforce main-subject gate, and rank
         (maphash
          (lambda (slug _present)

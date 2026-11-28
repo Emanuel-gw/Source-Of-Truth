@@ -1,88 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Quick v5.0 Dual-LMDB smoke test on the first 100k lines of latest-truthy.nt.bz2.
+# Uses /tmp/sot-test-bulk-* and cleans up via Python shutil.rmtree (no rm -rf).
+
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DB_DIR="$DIR/data/test-bulk.lmdb/"
-T_HEX="$DIR/data/test-t.hex"
-L_HEX="$DIR/data/test-l.hex"
+DUMP_FILE="${1:-/home/emanuel/Documents/Projetos/AI-Related/latest-truthy.nt.bz2}"
+DB_DIR="/tmp/sot-test-bulk.lmdb/"
+LIT_DIR="/tmp/sot-test-bulk-literals.lmdb/"
+WORK_DIR="/tmp/sot-test-bulk-work"
 
-# Force-compile and clean any old test dir via Lisp
-sbcl --non-interactive \
-  --eval '(require :asdf)' \
-  --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
-  --eval '(asdf:load-system :source-of-truth :force t)' \
-  --eval "(when (probe-file \"$DB_DIR\") (uiop:delete-directory-tree (uiop:ensure-directory-pathname \"$DB_DIR\") :validate t))"
+python3 -c '
+import os, shutil
+for p in ("/tmp/sot-test-bulk.lmdb", "/tmp/sot-test-bulk-literals.lmdb", "/tmp/sot-test-bulk-work"):
+    if os.path.exists(p):
+        shutil.rmtree(p)
+'
 
-(lbzip2 -dc -n 4 "$DIR/data/latest-truthy.nt.bz2" 2>/dev/null || true) \
-  | python3 "$DIR/scripts/extract-wikidata-hex.py" "$T_HEX" "$L_HEX" 100000
+WORK_DIR="$WORK_DIR" bash "$DIR/scripts/bulk-build-wikidata.sh" "$DB_DIR" "$DUMP_FILE" 500000
 
-sbcl --noinform --non-interactive \
-  --eval '(require :asdf)' \
-  --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
-  --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
-  --eval '(in-package #:sot)' \
-  --eval "(open-kb \"$DB_DIR\" :nosync t)" \
-  --eval '(register :relation (quote subclass-of) :transitive t :lazy t)' \
-  --eval '(register :relation (quote located-in) :transitive t :lazy t)' \
-  --eval '(bulk-init-wikidata-predicates)' \
-  --eval '(close-kb)'
+printf 'status\nask belgium capital ?c\nask belgium P1082 ?pop\nask belgium P297 ?iso\nquit\n' \
+  | bash "$DIR/sot" "$DB_DIR"
 
-LC_ALL=C sort -u "$T_HEX" \
-  | sbcl --noinform --non-interactive \
-      --eval '(require :asdf)' \
-      --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
-      --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
-      --eval '(in-package #:sot)' \
-      --eval "(open-kb \"$DB_DIR\" :nosync t)" \
-      --eval '(bulk-append-hex-index *standard-input* :spo)' \
-      --eval '(close-kb)'
+du -sh "$DB_DIR" "$LIT_DIR"
 
-LC_ALL=C sort -k2,2 -k3,3 -k1,1 -u "$T_HEX" \
-  | sbcl --noinform --non-interactive \
-      --eval '(require :asdf)' \
-      --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
-      --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
-      --eval '(in-package #:sot)' \
-      --eval "(open-kb \"$DB_DIR\" :nosync t)" \
-      --eval '(bulk-append-hex-index *standard-input* :pos)' \
-      --eval '(close-kb)'
-
-LC_ALL=C sort -k3,3 -k1,1 -k2,2 -u "$T_HEX" \
-  | sbcl --noinform --non-interactive \
-      --eval '(require :asdf)' \
-      --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
-      --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
-      --eval '(in-package #:sot)' \
-      --eval "(open-kb \"$DB_DIR\" :nosync t)" \
-      --eval '(bulk-append-hex-index *standard-input* :osp)' \
-      --eval '(close-kb)'
-
-LC_ALL=C sort -t $'\t' -k1,1 -u "$L_HEX" \
-  | sbcl --noinform --non-interactive \
-      --eval '(require :asdf)' \
-      --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
-      --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
-      --eval '(in-package #:sot)' \
-      --eval "(open-kb \"$DB_DIR\" :nosync t)" \
-      --eval '(bulk-append-labels-i2l *standard-input*)' \
-      --eval '(close-kb)'
-
-LC_ALL=C sort -t $'\t' -k2,2 -k1,1 -u "$L_HEX" \
-  | sbcl --noinform --non-interactive \
-      --eval '(require :asdf)' \
-      --eval "(asdf:load-asd (truename \"$DIR/source-of-truth.asd\"))" \
-      --eval '(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :source-of-truth))' \
-      --eval '(in-package #:sot)' \
-      --eval "(open-kb \"$DB_DIR\" :nosync t)" \
-      --eval '(bulk-append-labels-l2i *standard-input*)' \
-      --eval '(close-kb)'
-
-printf 'status\nask belgium capital ?c\nquit\n' | bash "$DIR/sot" "$DB_DIR"
-du -sh "$DB_DIR"
-
-# Cleanup test artifacts
-sbcl --noinform --non-interactive \
-  --eval '(require :uiop)' \
-  --eval "(when (probe-file \"$DB_DIR\") (uiop:delete-directory-tree (uiop:ensure-directory-pathname \"$DB_DIR\") :validate t))" \
-  --eval "(when (probe-file \"$T_HEX\") (delete-file \"$T_HEX\"))" \
-  --eval "(when (probe-file \"$L_HEX\") (delete-file \"$L_HEX\"))"
+python3 -c '
+import os, shutil
+for p in ("/tmp/sot-test-bulk.lmdb", "/tmp/sot-test-bulk-literals.lmdb", "/tmp/sot-test-bulk-work"):
+    if os.path.exists(p):
+        shutil.rmtree(p)
+'

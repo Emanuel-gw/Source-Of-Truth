@@ -456,12 +456,20 @@ def run_cat2_lmdb() -> CategoryReport:
                 latencies.append(ms)
                 rep.check("[Error]" not in out, "worker_ask_element", f"Error on {cmd}: {out[:200]}", cmd)
 
-        # Spot-check known ground-truth answers in Wikidata
+        # Spot-check known ground-truth answers in Wikidata (v5.0 Entities + Literals + Reverse LIT-POS)
         known_truth = [
             ("ask france capital ?x", "paris"),
             ("ask germany capital ?x", "berlin"),
             ("ask japan capital ?x", "tokyo"),
             ("ask albert-einstein birthplace ?x", "ulm"),
+            ("ask argon atomic-number ?x", "18"),
+            ("ask copper element-symbol ?x", "cu"),
+            ("ask albert-einstein P569 ?x", "1879-03-14"),
+            ("ask adolf-hitler P570 ?x", "1945-04-30"),
+            ("ask ?x element-symbol Cu", "copper"),
+            ("ask ?x atomic-number 18", "argon"),
+            ("ask albert-einstein P569 1879-03-14", "t"),
+            ("explain argon atomic-number 18", "wikidata"),
         ]
         for cmd, needle in known_truth:
             out, ms = worker.run(cmd)
@@ -695,12 +703,54 @@ def run_cat2_lmdb() -> CategoryReport:
       (sot:note "Sourdough Bread Recipe"
                 "Mix flour, water, salt, and active sourdough starter, ferment overnight, and bake at 450F."
                 :source :user :trust 95 :verified t)
-      ;; Very long >511 byte topic key (tests LMDB 511-byte limit clamping!)
+      ;; Very long >511 byte topic key (ASCII + multi-byte UTF-8 CJK tests!)
       (let* ((long-topic (make-string 600 :initial-element #\\a))
              (p (handler-case (sot:note long-topic "Long key payload text for stress test.")
                   (error (e) (format t "FAIL|long_passage_key|~A~%" e) nil))))
         (chk (not (null p)) "long_passage_key_ok" "600-byte topic should be clamped cleanly")
-        (chk (<= (length (getf p :topic)) 200) "long_passage_slug_clamped" "Slug should be <= 200 chars"))
+        (chk (<= (length (sot::str->octets (getf p :topic))) 200) "long_passage_slug_clamped" "Slug should be <= 200 UTF-8 bytes"))
+      (let* ((cjk-topic (make-string 200 :initial-element (code-char #x65E5))) ; 600 UTF-8 bytes!
+             (p (handler-case (sot:note cjk-topic "Multi-byte CJK UTF-8 key clamping test.")
+                  (error (e) (format t "FAIL|cjk_passage_key|~A~%" e) nil))))
+        (chk (not (null p)) "cjk_passage_key_ok" "600-byte CJK UTF-8 topic should clamp cleanly without MDB_BAD_VALSIZE")
+        (chk (<= (length (sot::str->octets (getf p :topic))) 180) "cjk_passage_slug_bytes" "CJK slug must be <= 180 UTF-8 bytes"))
+
+      ;; 4b. Decimal literal matching (string, single-float, double-float)
+      (sot:tell "lion mass 1.65")
+      (chk (sot:ask "lion mass 1.65") "decimal_ask_str" "String decimal query should match")
+      (chk (sot:ask '(sot::lion sot::mass 1.65f0)) "decimal_ask_single_float" "Single-float query should match double-float")
+      (chk (sot:ask '(sot::lion sot::mass 1.65d0)) "decimal_ask_double_float" "Double-float query should match")
+
+      ;; 4c. Shortest-path FIFO BFS in backward-find-path (diamond DAG: A->B->C->D vs A->D)
+      (sot:register :relation 'sub :transitive t :lazy t)
+      (sot:tell "dag-a sub dag-b")
+      (sot:tell "dag-b sub dag-c")
+      (sot:tell "dag-c sub dag-d")
+      (sot:tell "dag-a sub dag-d")
+      (let ((path (sot::backward-find-path 'sot::dag-a 'sot::sub 'sot::dag-d)))
+        (chk (= (length path) 1) "bfs_shortest_path" (format nil "Expected 1-hop shortest path, got ~D hops" (length path))))
+
+      ;; 4d. Historical re-activation + :on-conflict :reject rollback
+      (sot:tell "pluto is-a planet" :from 1930 :to 2006)
+      (sot:tell "pluto cannot be-planet")
+      (sot:forbid "(?x is-a planet) and (?x cannot be-planet)")
+      (sot:tell "pluto is-a planet" :on-conflict :reject)
+      (chk (not (sot:ask "pluto is-a planet")) "reject_historical_reactivation" "Rejected re-activation must roll back active justification")
+      (chk (sot:ask "pluto is-a planet" :at 1990) "reject_preserves_history" "Historical justification (1930..2006) must be preserved")
+
+      ;; 4e. Post-reboot TMS cascading retraction + true :read-only t mode
+      (sot:tell "canary is-a bird")
+      (chk (sot:ask "canary can fly") "tms_pre_reboot_derived" "canary can fly should be derived before reboot")
+      (sot:close-kb)
+      ;; Re-open read-only and verify write txn is rejected
+      (sot:open-kb "{tmp_db}/" :read-only t)
+      (chk (sot:ask "canary can fly") "readonly_ask_works" "Read-only open-kb should serve queries")
+      (chk (handler-case (progn (sot:tell "ro-fail is-a bad") nil) (error () t)) "readonly_blocks_write" "Read-only open-kb must reject write txns")
+      (sot:close-kb)
+      ;; Re-open read-write and verify post-reboot TMS forget cascades!
+      (sot:open-kb "{tmp_db}/")
+      (sot:forget "canary is-a bird")
+      (chk (not (sot:ask "canary can fly")) "tms_post_reboot_cascade" "Post-reboot forget must cascade-retract derived belief")
       ;; Empty topic & empty text must raise clean error
       (chk (handler-case (progn (sot:note "" "some text") nil) (error () t)) "empty_topic_errors" "Empty topic should error")
       (chk (handler-case (progn (sot:note "valid topic" "   ") nil) (error () t)) "empty_text_errors" "Empty text should error")

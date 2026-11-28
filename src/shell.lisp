@@ -130,10 +130,12 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand (capped to avoid E2B
                  append (cons (first e) (getf (rest e) :types))))
           (dolist (e entries)
             (let ((id (first e))
-                  (types (getf (rest e) :types)))
-              (format t "~&  ~A~@[  [types: ~{~A~^, ~}]~]~%"
+                  (types (getf (rest e) :types))
+                  (desc (getf (rest e) :description)))
+              (format t "~&  ~A~@[  [types: ~{~A~^, ~}]~]~@[  -- ~A~]~%"
                       (entity-display-name id)
-                      (when types (mapcar #'entity-display-name types)))))))))
+                      (when types (mapcar #'entity-display-name types))
+                      desc)))))))
 
 (defun print-shell-inspect (name-str)
   "Pretty-print INSPECT output with auto-hydrated Q<N> and P<N> labels."
@@ -145,7 +147,8 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand (capped to avoid E2B
         (let ((cands (resolve-entity-candidates norm)))
           (hydrate-wikidata-labels cands)
           (dolist (id cands)
-            (let* ((facts (sort (copy-list (store-query-triples id :any :any))
+            (let* ((desc (store-get-description id))
+                   (facts (sort (copy-list (store-query-triples id :any :any))
                                 #'string< :key #'prin1-to-string))
                    (shown (subseq facts 0 (min (length facts) 50))))
               (hydrate-wikidata-labels
@@ -154,6 +157,8 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand (capped to avoid E2B
                       (entity-display-name id)
                       (length facts)
                       (> (length facts) 50))
+              (when desc
+                (format t "  Description: ~A~%" desc))
               (dolist (f shown)
                 (format t "    ~A~%" (format-triple-human f)))))))))
 
@@ -247,11 +252,13 @@ When :READ-ONLY T, all mutating verbs and :APPLY/:SAVE flags are rejected."
            (explain f :at at :stream t)))
         ((or (string-equal cmd "verify") (string-equal cmd "online"))
          (if (zerop (length rest))
-             (let ((up (zerop (nth-value 2 (uiop:run-program
-                                            (list "curl" "-sf" "http://127.0.0.1:8089/health")
-                                            :ignore-error-status t)))))
-               (format t "~&Local LLM runner (127.0.0.1:8089): ~A~%"
-                       (if up "ONLINE (ready)" "STARTING / OFFLINE"))
+             (let* ((port (or (uiop:getenv "SOT_LLM_PORT") "8089"))
+                    (url  (format nil "http://127.0.0.1:~A/health" port))
+                    (up   (zerop (nth-value 2 (uiop:run-program
+                                               (list "curl" "-sf" url)
+                                               :ignore-error-status t)))))
+               (format t "~&Local LLM runner (127.0.0.1:~A): ~A~%"
+                       port (if up "ONLINE (ready)" "STARTING / OFFLINE"))
                (format t "Usage: ~A <claim or question> [apply|save]~%" cmd))
              (let* ((toks (tokenize-string rest))
                     (last-tok (car (last toks)))
@@ -444,7 +451,7 @@ Defaults to :ALLOW-EVAL NIL. Pass :READ-ONLY T for the public HTTP server so
 write verbs and :APPLY/:SAVE are enforced inside Common Lisp itself."
   (let ((*auto-hydrate-labels* (and *auto-hydrate-labels* (not read-only))))
     (when kb-path
-      (open-kb kb-path))
+      (open-kb kb-path :read-only read-only))
     (format t "<<<SOT_READY>>>~%")
     (finish-output)
     (unwind-protect

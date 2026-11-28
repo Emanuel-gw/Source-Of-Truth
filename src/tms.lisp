@@ -101,13 +101,17 @@ derived facts, the minimum trust of its premises (weakest-link principle)."
        (equal (justification-valid-to j1) (justification-valid-to j2))))
 
 (defun index-justification-assumptions (derived-triple just)
-  "Register JUST's :UNLESS assumptions in *ASSUMPTIONS-BY-TRIPLE* and
-:DERIVED premises in *DERIVED-BY-PREMISE* for O(1) lookup."
+  "Register JUST's :UNLESS assumptions in *ASSUMPTIONS-BY-TRIPLE*,
+:DERIVED premises in *DERIVED-BY-PREMISE*, and rule in *DERIVED-BY-RULE*
+for O(1) lookup on billion-scale LMDB stores."
   (dolist (assump (justification-assumptions just))
     (pushnew derived-triple (gethash assump *assumptions-by-triple*) :test #'equal))
   (when (eq (justification-kind just) :derived)
     (dolist (prem (justification-premises just))
-      (pushnew derived-triple (gethash prem *derived-by-premise*) :test #'equal))))
+      (pushnew derived-triple (gethash prem *derived-by-premise*) :test #'equal))
+    (when (justification-rule just)
+      (pushnew derived-triple (gethash (justification-rule just) *derived-by-rule*)
+               :test #'equal))))
 
 (defun unindex-belief-dependents (triple)
   "Remove TRIPLE from reverse TMS tables when it is retracted."
@@ -117,7 +121,13 @@ derived facts, the minimum trust of its premises (weakest-link principle)."
                (if rem
                    (setf (gethash k *assumptions-by-triple*) rem)
                    (remhash k *assumptions-by-triple*))))
-           *assumptions-by-triple*))
+           *assumptions-by-triple*)
+  (maphash (lambda (r deps)
+             (let ((rem (remove triple deps :test #'equal)))
+               (if rem
+                   (setf (gethash r *derived-by-rule*) rem)
+                   (remhash r *derived-by-rule*))))
+           *derived-by-rule*))
 
 (defun add-justification (triple just)
   "Attach JUST to TRIPLE's belief in *STORE* (creating the belief if needed).
@@ -233,26 +243,35 @@ derived belief. If so, strip those justifications and cascade retraction."
 
 (defun invalidate-rule-justifications (rule-name)
   "Remove all derived justifications produced by RULE-NAME and cascade
-retraction for any beliefs left unsupported."
+retraction for any beliefs left unsupported. Uses O(1) *DERIVED-BY-RULE* on
+LMDB so it never full-scans 568M+ base beliefs."
   (let ((store (ensure-store))
         (updated '())
         (newly-empty '()))
     (with-store-txn (store :read-only nil)
-      (store-map-beliefs
-       (lambda (triple belief-obj)
-         (let* ((old-justs (belief-justifications belief-obj))
-                (remaining
-                  (remove-if
-                   (lambda (j)
-                     (and (eq (justification-kind j) :derived)
-                          (eq (justification-rule j) rule-name)))
-                   old-justs)))
-           (when (< (length remaining) (length old-justs))
-             (setf (belief-justifications belief-obj) remaining)
-             (if (null remaining)
-                 (push triple newly-empty)
-                 (push (cons triple belief-obj) updated)))))
-       store)
+      (flet ((strip-from-belief (triple belief-obj)
+               (let* ((old-justs (belief-justifications belief-obj))
+                      (remaining
+                        (remove-if
+                         (lambda (j)
+                           (and (eq (justification-kind j) :derived)
+                                (eq (justification-rule j) rule-name)))
+                         old-justs)))
+                 (when (< (length remaining) (length old-justs))
+                   (setf (belief-justifications belief-obj) remaining)
+                   (if (null remaining)
+                       (push triple newly-empty)
+                       (push (cons triple belief-obj) updated))))))
+        (if (lmdb-store-p store)
+            (let ((cands (gethash rule-name *derived-by-rule*)))
+              (remhash rule-name *derived-by-rule*)
+              (dolist (triple cands)
+                (let ((belief-obj (store-get-belief triple store)))
+                  (when belief-obj
+                    (strip-from-belief triple belief-obj)))))
+            (progn
+              (remhash rule-name *derived-by-rule*)
+              (store-map-beliefs #'strip-from-belief store))))
       (dolist (pair updated)
         (store-put-belief (car pair) (cdr pair) store))
       (dolist (dead newly-empty)
@@ -260,11 +279,28 @@ retraction for any beliefs left unsupported."
       (when newly-empty
         (cascade-retract-queue newly-empty)))))
 
+(defun remove-justification (triple just)
+  "Remove a specific JUSTIFICATION from TRIPLE (used for clean :REJECT rollback
+without losing pre-existing historical justifications)."
+  (let* ((store (ensure-store))
+         (b (store-get-belief triple store)))
+    (when b
+      (with-store-txn (store :read-only nil)
+        (let ((remaining (remove just (belief-justifications b)
+                                 :test #'justification-equal-p :count 1)))
+          (if remaining
+              (progn
+                (setf (belief-justifications b) remaining)
+                (store-put-belief triple b store))
+              (store-delete-belief triple store))
+          (cascade-retract-queue (list triple)))))))
+
 (defun assert-base-belief (triple &key (kind :told) (source :user)
                                        (valid-from nil) (valid-to nil)
                                        (timestamp (get-universal-time)))
   "Assert a base (non-derived) belief with optional temporal bounds
-[VALID-FROM, VALID-TO) and invalidate violated :UNLESS assumptions when active."
+[VALID-FROM, VALID-TO) and invalidate violated :UNLESS assumptions when active.
+Returns (values newly-active-or-believed-p invalidated added-p just)."
   (let ((store (ensure-store))
         (just (make-justification :kind kind
                                   :source source
@@ -272,13 +308,16 @@ retraction for any beliefs left unsupported."
                                   :valid-to valid-to
                                   :timestamp timestamp)))
     (with-store-txn (store :read-only nil)
-      (multiple-value-bind (newly-believed-p _added-p)
-          (add-justification triple just)
-        (declare (ignore _added-p))
-        ;; Only invalidate present :UNLESS assumptions if this fact is currently active
-        (let ((invalidated (when (and newly-believed-p (null valid-to))
-                             (invalidate-assumptions-for triple))))
-          (values newly-believed-p invalidated))))))
+      (let ((was-active-p (belief-exists-p triple nil)))
+        (multiple-value-bind (newly-believed-p added-p)
+            (add-justification triple just)
+          (let* ((newly-active-p (and added-p (null valid-to) (not was-active-p)))
+                 (invalidated (when newly-active-p
+                                (invalidate-assumptions-for triple))))
+            (values (or newly-believed-p newly-active-p)
+                    invalidated
+                    added-p
+                    just)))))))
 
 (defun retract-belief (triple &key (only-active nil))
   "Explicitly forget TRIPLE and cascade-retract all derived beliefs that

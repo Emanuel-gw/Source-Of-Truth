@@ -177,13 +177,17 @@
           (setf (aref buf i) (sb-sys:sap-ref-8 sap i)))
         (sb-ext:octets-to-string buf :external-format :utf-8))))
 
-(defun lmdb-open-env (dir &key (map-size (* 1024 1024 1024)) (max-dbs 8) (nosync nil))
+(defun lmdb-open-env (dir &key (map-size (* 1024 1024 1024)) (max-dbs 8)
+                               (nosync nil) (read-only nil))
   "Open or create an LMDB environment at directory DIR.
+When :READ-ONLY T, opens with MDB_RDONLY and never creates directories or writes.
 Always closes the native MDB_env handle if setup/open fails."
   (ensure-lmdb-loaded)
   (let ((dir-str (namestring (uiop:ensure-directory-pathname dir)))
-        (flags (if nosync +mdb-nosync+ 0)))
-    (ensure-directories-exist dir-str)
+        (flags (logior (if nosync +mdb-nosync+ 0)
+                       (if read-only +mdb-rdonly+ 0))))
+    (unless read-only
+      (ensure-directories-exist dir-str))
     (multiple-value-bind (rc env) (%mdb-env-create)
       (lmdb-check rc "mdb_env_create")
       (let ((ok nil))
@@ -224,9 +228,9 @@ Always closes the native MDB_env handle if setup/open fails."
   "Abort an LMDB transaction."
   (%mdb-txn-abort txn))
 
-(defun lmdb-open-dbi (txn name)
-  "Open or create a named sub-database inside TXN."
-  (multiple-value-bind (rc dbi) (%mdb-dbi-open txn name +mdb-create+)
+(defun lmdb-open-dbi (txn name &key (create t))
+  "Open (or create when :CREATE T) a named sub-database inside TXN."
+  (multiple-value-bind (rc dbi) (%mdb-dbi-open txn name (if create +mdb-create+ 0))
     (lmdb-check rc (format nil "mdb_dbi_open(~A)" name))
     dbi))
 

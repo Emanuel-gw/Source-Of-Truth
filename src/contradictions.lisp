@@ -105,11 +105,14 @@ or whose :UNIQUE / :FORBID rule is no longer active."
                   (otherwise t))))
          *conflicts*)))
 
-(defun check-contradictions (&key (warn t))
+(defun check-contradictions (&key (warn t) (delta nil))
   "Scan *STORE* against all FORBID constraints and :UNIQUE relations using
-SPO/POS/OSP indexes. Returns the list of newly flagged CONFLICT structs."
+SPO/POS/OSP indexes. When DELTA is non-NIL, checks :UNIQUE relations
+incrementally on touched (subject, pred) pairs in O(log N) (covering both
+spo64 and lit-spo without O(N) full-DB scans!)."
   (prune-resolved-conflicts)
-  (let ((newly-flagged '()))
+  (let ((newly-flagged '())
+        (store (ensure-store)))
     ;; 1. Check all FORBID constraints via indexed matcher (active beliefs only!)
     (dolist (c (list-constraints))
       (dolist (bindings (match-patterns-indexed (constraint-patterns c)))
@@ -121,22 +124,40 @@ SPO/POS/OSP indexes. Returns the list of newly flagged CONFLICT structs."
                                           inst-facts :warn warn)))
               (when new-c
                 (push new-c newly-flagged)))))))
-    ;; 2. Check all :UNIQUE relations via POS index (active beliefs only!)
-    (dolist (spec (list-relations))
-      (when (relation-spec-unique-p spec)
-        (let ((pred (relation-spec-name spec))
-              (by-subj (make-hash-table :test #'equal)))
-          (dolist (triple (store-query-triples :any pred :any))
-            (when (belief-exists-p triple)
-              (push triple (gethash (first triple) by-subj))))
-          (maphash (lambda (_subj triples)
-                     (declare (ignore _subj))
-                     (when (> (length triples) 1)
-                       (let ((new-c (record-conflict :unique pred
-                                                     triples :warn warn)))
-                         (when new-c
-                           (push new-c newly-flagged)))))
-                   by-subj))))
+    ;; 2. Check :UNIQUE relations (incremental on DELTA, or bounded scan on small KBs)
+    (if delta
+        (let ((checked (make-hash-table :test #'equal)))
+          (dolist (tr delta)
+            (let* ((subj (first tr))
+                   (pred (second tr))
+                   (spec (gethash pred *relations*))
+                   (pair (cons subj pred)))
+              (when (and spec (relation-spec-unique-p spec)
+                         (not (gethash pair checked)))
+                (setf (gethash pair checked) t)
+                (let ((active (remove-if-not #'belief-exists-p
+                                             (store-query-triples subj pred :any store))))
+                  (when (> (length active) 1)
+                    (let ((new-c (record-conflict :unique pred active :warn warn)))
+                      (when new-c
+                        (push new-c newly-flagged)))))))))
+        ;; Full scan only when store is small (< 100k beliefs) to avoid OOM on Wikidata
+        (unless (and (lmdb-store-p store) (>= (store-belief-count store) 100000))
+          (dolist (spec (list-relations))
+            (when (relation-spec-unique-p spec)
+              (let ((pred (relation-spec-name spec))
+                    (by-subj (make-hash-table :test #'equal)))
+                (dolist (triple (store-query-triples :any pred :any store))
+                  (when (belief-exists-p triple)
+                    (push triple (gethash (first triple) by-subj))))
+                (maphash (lambda (_subj triples)
+                           (declare (ignore _subj))
+                           (when (> (length triples) 1)
+                             (let ((new-c (record-conflict :unique pred
+                                                           triples :warn warn)))
+                               (when new-c
+                                 (push new-c newly-flagged)))))
+                         by-subj))))))
     (nreverse newly-flagged)))
 
 (defun find-conflict (id)

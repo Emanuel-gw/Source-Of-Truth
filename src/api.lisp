@@ -24,7 +24,9 @@ Returns (values newly-derived newly-flagged-conflicts)."
       (run-inference :delta delta :full-scan full-scan
                      :only-rules only-rules :trace trace)
     (declare (ignore _iters))
-    (let ((new-conflicts (check-contradictions :warn warn)))
+    (let ((new-conflicts (check-contradictions :warn warn
+                                               :delta (unless full-scan
+                                                        (append delta derived)))))
       (maybe-auto-save)
       (values derived new-conflicts))))
 
@@ -39,11 +41,22 @@ that does not collide with any persisted rule or constraint across restarts."
 ;;; Storage & Batch Verbs: OPEN-KB, CLOSE-KB, WITH-BATCH
 ;;; --------------------------------------------------------------------------
 
-(defun open-kb (dir &key (map-size (* 256 1024 1024 1024)) (nosync nil))
+(defun open-kb (dir &key (map-size (* 256 1024 1024 1024))
+                         (lit-map-size (* 128 1024 1024 1024))
+                         (literals-dir nil)
+                         (create-literals nil)
+                         (read-only nil)
+                         (nosync nil))
   "Open (or create) an LMDB-backed Source of Truth at directory DIR.
-All existing beliefs, indexes, and rules are restored instantaneously from
-disk with zero flat-file parsing overhead."
-  (let ((new-store (open-lmdb-store dir :map-size map-size :nosync nosync)))
+When :READ-ONLY T, opens both LMDB environments with MDB_RDONLY (zero writes).
+Automatically attaches the companion literal LMDB (<stem>-literals.lmdb/) if
+present, or creates it when :CREATE-LITERALS T / :LITERALS-DIR is supplied."
+  (let ((new-store (open-lmdb-store dir :map-size map-size
+                                        :lit-map-size lit-map-size
+                                        :literals-dir literals-dir
+                                        :create-literals create-literals
+                                        :read-only read-only
+                                        :nosync nosync)))
     (when (lmdb-store-p *store*)
       (close-lmdb-store *store*))
     (setf *store* new-store
@@ -55,6 +68,7 @@ disk with zero flat-file parsing overhead."
     (clrhash *suppressed*)
     (clrhash *assumptions-by-triple*)
     (clrhash *derived-by-premise*)
+    (clrhash *derived-by-rule*)
     (load-meta-from-lmdb *store*)
     ;; Only run global contradiction scan on small KBs (< 100k beliefs) so
     ;; opening billion-scale Wikidata stays O(1) (~1 ms) and never OOMs.
@@ -65,7 +79,8 @@ disk with zero flat-file parsing overhead."
 (defun close-kb ()
   "Close the active LMDB-backed store and switch back to an in-memory store."
   (when (lmdb-store-p *store*)
-    (sync-meta-to-lmdb *store*)
+    (unless (lmdb-store-read-only-p *store*)
+      (sync-meta-to-lmdb *store*))
     (close-lmdb-store *store*))
   (setf *store* (make-memory-store))
   (clear-all-state)
@@ -100,10 +115,10 @@ faster."
   - Else if TERM matches 2+ canonical entities, signal a clear disambiguation
     error listing the candidates so the caller picks the right one.
   - Else (brand-new entity), keep TERM as-is."
-  (if (or (numberp term) (keywordp term))
+  (if (or (numberp term) (keywordp term) (stringp term))
       term
       (let* ((label-pred (normalize-atom "LABEL"))
-             (direct-p (store-query-triples term :any :any))
+             (direct-p (store-any-triple-with-s-p term))
              (by-label (unless direct-p
                          (remove-duplicates
                           (mapcar #'first (store-query-triples :any label-pred term))
@@ -154,7 +169,7 @@ and flags ambiguous ones unless :DISAMBIGUATE NIL is passed."
     (unless (ground-triple-p triple)
       (error "TELL requires a concrete fact without ?variables, got: ~S" triple))
     (remhash triple *suppressed*)
-    (multiple-value-bind (newly-believed-p _invalidated)
+    (multiple-value-bind (newly-believed-p _invalidated added-p new-just)
         (assert-base-belief triple :kind :told :source source
                             :valid-from from :valid-to to)
       (declare (ignore _invalidated))
@@ -169,8 +184,8 @@ and flags ambiguous ones unless :DISAMBIGUATE NIL is passed."
                        :trace trace)
             (if (and (eq on-conflict :reject) new-conflicts)
                 (progn
-                  (when newly-believed-p
-                    (retract-belief triple))
+                  (when added-p
+                    (remove-justification triple new-just))
                   (run-inference :only-rules (list-unless-rules) :full-scan t)
                   (check-contradictions :warn nil)
                   (maybe-auto-save)
@@ -214,6 +229,8 @@ derivations cleanly via Truth Maintenance)."
                source (getf (nthcdr 3 args) :source :user))))
       (t
        (error "ASSIGN expects (assign \"entity prop val\" ...) or (assign entity prop val ...).")))
+    (unless *in-batch-p*
+      (setf triple (disambiguate-tell-triple triple)))
     (let* ((subj (first triple))
            (pred (second triple))
            (old-triples (remove triple (store-query-triples subj pred :any) :test #'equal))
@@ -251,9 +268,9 @@ on it. Re-checks :UNLESS rules in case forgetting an exception restores a defaul
 
 (defun resolve-entity-candidates (term)
   "Resolve a human term like PARIS or MERCURY to its canonical entity ID(s).
-Checks both direct existence and (?id LABEL term) via the POS index.
+Checks both direct existence and (?id LABEL term) via the Label DB.
 Returns a non-empty list of candidate atoms."
-  (if (or (variable-p term) (numberp term))
+  (if (or (variable-p term) (numberp term) (stringp term))
       (list term)
       (let* ((label-pred (normalize-atom "LABEL"))
              (by-label (mapcar #'first (store-query-triples :any label-pred term)))
@@ -266,10 +283,16 @@ Returns a non-empty list of candidate atoms."
 
 (defun expand-pattern-by-labels (pattern)
   "Expand a pattern's subject and object slots using label resolution.
-Predicate slot is kept canonical. Returns a list of candidate patterns."
+Predicate slot is kept canonical. Always retains the raw object atom alongside
+any label-resolved entity IDs so literal lookups like (ask ?x element-symbol Cu)
+still match even when \"CU\" is also an entity label."
   (let* ((s-cands (resolve-entity-candidates (first pattern)))
          (p (second pattern))
-         (o-cands (resolve-entity-candidates (third pattern)))
+         (raw-o (third pattern))
+         (o-resolved (resolve-entity-candidates raw-o))
+         (o-cands (if (or (variable-p raw-o) (member raw-o o-resolved :test #'equal))
+                      o-resolved
+                      (cons raw-o o-resolved)))
          (out '()))
     (dolist (s s-cands)
       (dolist (o o-cands)
@@ -279,19 +302,53 @@ Predicate slot is kept canonical. Returns a list of candidate patterns."
 (defun ask-patterns-smart (patterns &optional (bindings-list (list '()))
                                               (store (ensure-store)))
   "Evaluate ASK patterns with automatic human label resolution, context-aware
-disambiguation, SPO/POS/OSP indexing, and lazy backward chaining."
+disambiguation, SPO/POS/OSP + Literal indexing, and lazy backward chaining.
+Runs inside a single read-only Dual-LMDB transaction and avoids Cartesian-product
+blowups on double-ambiguous labels."
   (if (or (null patterns) (null bindings-list))
       bindings-list
-      (let ((cand-pats (expand-pattern-by-labels (first patterns)))
-            (next-bindings '()))
-        (dolist (bindings bindings-list)
-          (dolist (pat cand-pats)
-            (dolist (fact (backward-match-pattern pat bindings store))
-              (multiple-value-bind (new-bindings matched-p)
-                  (match-triple pat fact bindings)
-                (when matched-p
-                  (pushnew new-bindings next-bindings :test #'equal))))))
-        (ask-patterns-smart (rest patterns) (nreverse next-bindings) store))))
+      (with-store-txn (store :read-only t)
+        (with-lit-txn (store :read-only t)
+          (let* ((pat0 (first patterns))
+                 (s-cands (resolve-entity-candidates (first pat0)))
+                 (p (second pat0))
+                 (raw-o (third pat0))
+                 (o-resolved (resolve-entity-candidates raw-o))
+                 (o-cands (if (or (variable-p raw-o) (member raw-o o-resolved :test #'equal))
+                              o-resolved
+                              (cons raw-o o-resolved)))
+                 (seen (make-hash-table :test #'equal))
+                 (next-bindings '()))
+            (flet ((emit-binding (nb)
+                     (unless (gethash nb seen)
+                       (setf (gethash nb seen) t)
+                       (push nb next-bindings))))
+              (if (and (> (length s-cands) 20) (> (length o-cands) 20)
+                       (not (variable-p raw-o)))
+                  ;; Hash-join O(|S| + |O|) instead of O(|S| * |O|) Cartesian product!
+                  (let ((o-set (make-hash-table :test #'equal)))
+                    (dolist (oc o-cands) (setf (gethash oc o-set) t))
+                    (dolist (bindings bindings-list)
+                      (dolist (s s-cands)
+                        (let ((open-pat (list s p (normalize-atom "?__O__"))))
+                          (dolist (fact (backward-match-pattern open-pat bindings store))
+                            (when (or (gethash (third fact) o-set)
+                                      (some (lambda (oc) (literal-atom-equal-p (third fact) oc))
+                                            o-cands))
+                              (multiple-value-bind (new-bindings matched-p)
+                                  (match-triple (list s p (third fact)) fact bindings)
+                                (when matched-p
+                                  (emit-binding new-bindings)))))))))
+                  ;; Standard expansion
+                  (let ((cand-pats (expand-pattern-by-labels pat0)))
+                    (dolist (bindings bindings-list)
+                      (dolist (pat cand-pats)
+                        (dolist (fact (backward-match-pattern pat bindings store))
+                          (multiple-value-bind (new-bindings matched-p)
+                              (match-triple pat fact bindings)
+                            (when matched-p
+                              (emit-binding new-bindings)))))))))
+            (ask-patterns-smart (rest patterns) (nreverse next-bindings) store))))))
 
 (defun ask (query-input &key (at nil))
   "Query the Source of Truth using plain names, canonical IDs, or Lisp forms.
@@ -341,13 +398,15 @@ Returns a list of (entity-id :types (...) :description ...)."
          (is-a-pred (normalize-atom "IS-A"))
          (desc-pred (normalize-atom "DESCRIPTION"))
          (by-label (mapcar #'first (store-query-triples :any label-pred norm)))
-         (direct (when (store-query-triples norm :any :any) (list norm)))
+         (direct (when (store-any-triple-with-s-p norm) (list norm)))
          (ids (sort (remove-duplicates (append by-label direct) :test #'equal)
                     #'string< :key #'prin1-to-string))
          (entries
            (mapcar (lambda (id)
                      (let ((types (mapcar #'third (store-query-triples id is-a-pred :any)))
-                           (descs (mapcar #'third (store-query-triples id desc-pred :any))))
+                           (descs (or (let ((d (store-get-description id)))
+                                        (when d (list d)))
+                                      (mapcar #'third (store-query-triples id desc-pred :any)))))
                        (list id :types types :description (first descs))))
                    ids)))
     (when stream
@@ -366,11 +425,16 @@ Returns a list of (entity-id :types (...) :description ...)."
     entries))
 
 (defun inspect-single-entity (norm stream)
-  "Print summary for one canonical entity NORM."
-  (let* ((as-subject (sort (copy-list (store-query-triples norm :any :any))
+  "Print summary for one canonical entity NORM (omitting huge incoming-edge
+scans on billion-scale LMDB hub entities to prevent OOM)."
+  (let* ((store (ensure-store))
+         (as-subject (sort (copy-list (store-query-triples norm :any :any store))
                            #'string< :key #'prin1-to-string))
-         (as-object  (sort (copy-list (store-query-triples :any :any norm))
-                           #'string< :key #'prin1-to-string))
+         (as-object  (unless (and (lmdb-store-p store)
+                                  (>= (store-belief-count store) 100000))
+                       (sort (copy-list (store-query-triples :any :any norm store))
+                             #'string< :key #'prin1-to-string)))
+         (desc (store-get-description norm store))
          (related-conflicts
            (remove-if-not
             (lambda (c)
@@ -378,6 +442,8 @@ Returns a list of (entity-id :types (...) :description ...)."
                     (conflict-facts c)))
             *conflicts*)))
     (format stream "~&Entity ~A~%" norm)
+    (when desc
+      (format stream "  Description: ~A~%" desc))
     (format stream "  Facts (~D):~%" (length as-subject))
     (dolist (f as-subject)
       (format stream "    ~S~%" f))
@@ -441,7 +507,7 @@ Returns a list of (entity-id :types (...) :description ...)."
                                    (format nil "What is ~A?" topic))))
                  (values (verify online-q :apply nil :stream stream) :online))))))
       (otherwise
-       (if (string-equal p "UNKNOWN")
+       (if (or (null p) (string-equal p "UNKNOWN"))
            (let ((local-passages (lookup topic :limit 2 :stream nil)))
              (when stream
                (format stream "~&[Router] Intent=~A (outside local predicates)~%" intent))
@@ -665,6 +731,12 @@ FORBID constraints, trust scores, and open conflicts."
         (format stream "Backend:     In-Memory Indexed Store~%"))
     (format stream "Beliefs:     ~:D~%" (store-belief-count))
     (format stream "Labels:      ~:D~%" (store-label-count))
+    (let ((lcount (store-literal-count))
+          (dcount (store-description-count)))
+      (when (plusp lcount)
+        (format stream "Literals:    ~:D~%" lcount))
+      (when (plusp dcount)
+        (format stream "Descriptions:~13T~:D~%" dcount)))
     (format stream "Passages:    ~:D~%" (passage-count))
     (format stream "Conflicts:   ~D (policy: ~S)~%" (length *conflicts*) *conflict-policy*)
     (let ((rules (list-rules)))

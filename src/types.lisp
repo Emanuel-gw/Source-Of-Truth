@@ -61,6 +61,11 @@ O(1) instead of scanning the entire belief store on every TELL!")
 list of derived triples that depend on P. Eliminates O(N) full-DB scans
 during CASCADE-RETRACT-QUEUE on billion-scale LMDB stores!")
 
+(defparameter *derived-by-rule* (make-hash-table :test #'eq)
+  "O(1) reverse index for :DERIVED rules: maps rule-name symbol ->
+list of derived triples produced by that rule. Eliminates O(N) full-DB scans
+during INVALIDATE-RULE-JUSTIFICATIONS on billion-scale LMDB stores!")
+
 (defparameter *query-time* nil
   "Dynamic temporal query point (integer year/timestamp, or NIL for present).
 Bound automatically by (ASK ... :AT <time>) and (EXPLAIN ... :AT <time>).")

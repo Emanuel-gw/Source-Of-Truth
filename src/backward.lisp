@@ -26,56 +26,88 @@
   "Indexed store lookup filtered by temporal validity at *QUERY-TIME*."
   (remove-if-not #'belief-exists-p (store-query-triples s p o store)))
 
+(defun make-fifo-queue (&optional initial-item)
+  "Create an O(1) FIFO queue represented as (head-cons . tail-cons)."
+  (if initial-item
+      (let ((cell (list initial-item)))
+        (cons cell cell))
+      (cons nil nil)))
+
+(defun fifo-empty-p (q)
+  (null (car q)))
+
+(defun fifo-enqueue (q item)
+  (let ((cell (list item)))
+    (if (null (car q))
+        (setf (car q) cell (cdr q) cell)
+        (setf (cddr q) cell (cdr q) cell)))
+  q)
+
+(defun fifo-dequeue (q)
+  (let ((cell (car q)))
+    (when cell
+      (setf (car q) (cdr cell))
+      (when (null (car q))
+        (setf (cdr q) nil))
+      (car cell))))
+
 (defun backward-reachable-objects (subj pred &optional (store (ensure-store)))
-  "Forward BFS from SUBJ along active PRED edges."
-  (let ((visited (make-hash-table :test #'equal))
-        (queue (list subj))
-        (results '()))
-    (setf (gethash subj visited) t)
-    (loop while queue do
-      (let ((cur (pop queue)))
-        (dolist (tr (active-store-query-triples cur pred :any store))
-          (let ((nxt (third tr)))
-            (unless (gethash nxt visited)
-              (setf (gethash nxt visited) t)
-              (push nxt results)
-              (push nxt queue))))))
-    (nreverse results)))
+  "Forward BFS from SUBJ along active PRED edges (true FIFO queue, single LMDB txn)."
+  (with-store-txn (store :read-only t)
+    (with-lit-txn (store :read-only t)
+      (let ((visited (make-hash-table :test #'equal))
+            (queue (make-fifo-queue subj))
+            (results '()))
+        (setf (gethash subj visited) t)
+        (loop until (fifo-empty-p queue) do
+          (let ((cur (fifo-dequeue queue)))
+            (dolist (tr (active-store-query-triples cur pred :any store))
+              (let ((nxt (third tr)))
+                (unless (gethash nxt visited)
+                  (setf (gethash nxt visited) t)
+                  (push nxt results)
+                  (fifo-enqueue queue nxt))))))
+        (nreverse results)))))
 
 (defun backward-reachable-subjects (pred obj &optional (store (ensure-store)))
-  "Reverse BFS from OBJ along active incoming PRED edges."
-  (let ((visited (make-hash-table :test #'equal))
-        (queue (list obj))
-        (results '()))
-    (setf (gethash obj visited) t)
-    (loop while queue do
-      (let ((cur (pop queue)))
-        (dolist (tr (active-store-query-triples :any pred cur store))
-          (let ((prev (first tr)))
-            (unless (gethash prev visited)
-              (setf (gethash prev visited) t)
-              (push prev results)
-              (push prev queue))))))
-    (nreverse results)))
+  "Reverse BFS from OBJ along active incoming PRED edges (true FIFO queue, single LMDB txn)."
+  (with-store-txn (store :read-only t)
+    (with-lit-txn (store :read-only t)
+      (let ((visited (make-hash-table :test #'equal))
+            (queue (make-fifo-queue obj))
+            (results '()))
+        (setf (gethash obj visited) t)
+        (loop until (fifo-empty-p queue) do
+          (let ((cur (fifo-dequeue queue)))
+            (dolist (tr (active-store-query-triples :any pred cur store))
+              (let ((prev (first tr)))
+                (unless (gethash prev visited)
+                  (setf (gethash prev visited) t)
+                  (push prev results)
+                  (fifo-enqueue queue prev))))))
+        (nreverse results)))))
 
 (defun backward-find-path (subj pred obj &optional (store (ensure-store)))
-  "Find the shortest chain of active PRED triples connecting SUBJ to OBJ."
-  (let ((visited (make-hash-table :test #'equal))
-        (queue (list (cons subj nil))))
-    (setf (gethash subj visited) t)
-    (loop while queue do
-      (let* ((item (pop queue))
-             (cur (car item))
-             (path (cdr item)))
-        (dolist (tr (active-store-query-triples cur pred :any store))
-          (let ((nxt (third tr))
-                (next-path (cons tr path)))
-            (when (equal nxt obj)
-              (return-from backward-find-path (nreverse next-path)))
-            (unless (gethash nxt visited)
-              (setf (gethash nxt visited) t)
-              (push (cons nxt next-path) queue))))))
-    nil))
+  "Find the shortest chain of active PRED triples connecting SUBJ to OBJ
+using true FIFO Breadth-First Search in a single LMDB read transaction."
+  (with-store-txn (store :read-only t)
+    (with-lit-txn (store :read-only t)
+      (let ((visited (make-hash-table :test #'equal))
+            (queue (make-fifo-queue (cons subj nil))))
+        (setf (gethash subj visited) t)
+        (loop until (fifo-empty-p queue) do
+          (let* ((item (fifo-dequeue queue))
+                 (cur (car item))
+                 (path (cdr item)))
+            (dolist (tr (active-store-query-triples cur pred :any store))
+              (let ((nxt (third tr))
+                    (next-path (cons tr path)))
+                (when (equal nxt obj)
+                  (return-from backward-find-path (nreverse next-path)))
+                (unless (gethash nxt visited)
+                  (setf (gethash nxt visited) t)
+                  (fifo-enqueue queue (cons nxt next-path)))))))
+        nil))))
 
 (defun backward-match-pattern (pattern bindings &optional (store (ensure-store)))
   "Match a single PATTERN using the indexed store (filtered by *QUERY-TIME*)

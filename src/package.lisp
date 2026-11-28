@@ -25,6 +25,12 @@
    #:bulk-append-hex-index
    #:bulk-append-labels-i2l
    #:bulk-append-labels-l2i
+   #:bulk-append-lit-spo
+   #:bulk-append-lit-pos
+   #:bulk-append-descs
+   #:store-literal-count
+   #:store-description-count
+   #:store-get-description
    ;; Knowledge & State verbs
    #:tell
    #:assign

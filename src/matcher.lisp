@@ -47,11 +47,11 @@ Returns (values updated-bindings matched-p)."
      (multiple-value-bind (bound-val bound-p)
          (lookup-binding pattern-elem bindings)
        (if bound-p
-           (if (equal bound-val fact-elem)
+           (if (literal-atom-equal-p bound-val fact-elem)
                (values bindings t)
                (values nil nil))
            (values (acons pattern-elem fact-elem bindings) t))))
-    ((equal pattern-elem fact-elem)
+    ((literal-atom-equal-p pattern-elem fact-elem)
      (values bindings t))
     (t
      (values nil nil))))
@@ -80,24 +80,26 @@ concrete value if bound/constant, or :ANY if it is still an unbound ?variable."
 
 (defun match-patterns-indexed (patterns &optional (bindings-list (list '()))
                                                   (store (ensure-store)))
-  "Join PATTERNS against STORE using O(1) / O(log N + K) SPO/POS/OSP indexes.
-Returns all binding alists satisfying every pattern simultaneously."
+  "Join PATTERNS against STORE using O(1) / O(log N + K) SPO/POS/OSP + Literal
+indexes inside a single read-only LMDB transaction (no N+1 txns!)."
   (if (or (null patterns) (null bindings-list))
       bindings-list
-      (let ((first-pat (first patterns))
-            (next-bindings '()))
-        (dolist (bindings bindings-list)
-          (let* ((qs (pattern-slot-for-index (first first-pat) bindings))
-                 (qp (pattern-slot-for-index (second first-pat) bindings))
-                 (qo (pattern-slot-for-index (third first-pat) bindings))
-                 (candidates (store-query-triples qs qp qo store)))
-            (dolist (fact candidates)
-              (when (belief-exists-p fact)
-                (multiple-value-bind (new-bindings matched-p)
-                    (match-triple first-pat fact bindings)
-                  (when matched-p
-                    (push new-bindings next-bindings)))))))
-        (match-patterns-indexed (rest patterns) (nreverse next-bindings) store))))
+      (with-store-txn (store :read-only t)
+        (with-lit-txn (store :read-only t)
+          (let ((first-pat (first patterns))
+                (next-bindings '()))
+            (dolist (bindings bindings-list)
+              (let* ((qs (pattern-slot-for-index (first first-pat) bindings))
+                     (qp (pattern-slot-for-index (second first-pat) bindings))
+                     (qo (pattern-slot-for-index (third first-pat) bindings))
+                     (candidates (store-query-triples qs qp qo store)))
+                (dolist (fact candidates)
+                  (when (belief-exists-p fact)
+                    (multiple-value-bind (new-bindings matched-p)
+                        (match-triple first-pat fact bindings)
+                      (when matched-p
+                        (push new-bindings next-bindings)))))))
+            (match-patterns-indexed (rest patterns) (nreverse next-bindings) store))))))
 
 (defun match-patterns-with-delta (patterns delta-pos delta-triples
                                   &optional (store (ensure-store)))

@@ -250,7 +250,7 @@ classification rule, compile it natively, and register it in *RULES*."
       (when (null common)
         (error "Cannot learn concept ~S: feature-bearing instances share no common features."
                cat))
-      (setf common (sort (copy-list common) #'string< :key #'symbol-name))
+      (setf common (sort (copy-list common) #'string< :key #'prin1-to-string))
       (let* ((rule-name (intern (format nil "CLASSIFY-AS-~A" (symbol-name cat))
                                 *sot-package*))
              (doc (format nil "Learned: entities with features ~{~A~^, ~} are ~A."
