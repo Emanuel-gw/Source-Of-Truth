@@ -641,11 +641,13 @@ bounds."
                 (if (eq consensus :llm_synthesis) "Sources consulted" "Sources checked")
                 (length sources))
         (dolist (s sources)
-          (format stream "    - [~A] ~A (trust=~D) -> ~A~%"
+          (format stream "    - [~A] ~A (trust=~D) -> ~A~@[ | ~A~]~%"
                   (if (getf s :verified) "VERIFIED" "UNVERIFIED")
                   (getf s :domain)
                   (getf s :trust 0)
-                  (getf s :verdict)))))
+                  (getf s :verdict)
+                  (let ((su (getf s :url)))
+                    (when (and (stringp su) (plusp (length su))) su))))))
     (when apply
       (let* ((tokens (tokenize-string claim-str)))
         (if (not vbacked)

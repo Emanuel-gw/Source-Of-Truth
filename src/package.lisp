@@ -56,6 +56,8 @@
    #:resolve
    #:save
    #:load-kb
+   #:export-personal-layer
+   #:import-personal-layer
    #:enable-auto-save
    #:disable-auto-save
    #:reset-kb

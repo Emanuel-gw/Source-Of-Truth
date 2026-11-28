@@ -130,6 +130,43 @@ safely bounded under LMDB's 511-byte key limit."
            (dolist (tok toks)
              (lmdb-del-bytes txn dbi (make-passage-tok-key tok slug)))))))))
 
+(defparameter *enable-semantic-vectors* t
+  "When T on LMDB stores, NOTE/FORGET-PASSAGE/LOOKUP also sync with the
+hybrid semantic vector index (scripts/passage-vectors.py).")
+
+(defun sync-passage-vector-upsert (slug title text)
+  "Best-effort upsert of a passage into the hybrid semantic vector index."
+  (when (and *enable-semantic-vectors* (lmdb-store-p (ensure-store)))
+    (handler-case
+        (uiop:run-program
+         (list "python3" "scripts/passage-vectors.py" "upsert" slug title text)
+         :output nil :error-output nil :ignore-error-status t)
+      (error () nil))))
+
+(defun sync-passage-vector-delete (slug)
+  "Best-effort delete of a passage from the hybrid semantic vector index."
+  (when (and *enable-semantic-vectors* (lmdb-store-p (ensure-store)))
+    (handler-case
+        (uiop:run-program
+         (list "python3" "scripts/passage-vectors.py" "delete" slug)
+         :output nil :error-output nil :ignore-error-status t)
+      (error () nil))))
+
+(defun query-passage-vectors (query &key (limit 5))
+  "Query the hybrid semantic vector index. Returns alist ((slug . score-0-to-100) ...)."
+  (when (and *enable-semantic-vectors* (lmdb-store-p (ensure-store)))
+    (handler-case
+        (let ((out (uiop:run-program
+                    (list "python3" "scripts/passage-vectors.py" "search" "--sexp"
+                          "--limit" (princ-to-string limit) query)
+                    :output :string :error-output nil :ignore-error-status t)))
+          (when (and out (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) out))))
+            (with-standard-io-syntax
+              (let ((*read-eval* nil)
+                    (*package* (find-package '#:source-of-truth)))
+                (read-from-string out)))))
+      (error () nil))))
+
 (defun note (topic text &key (title nil) (source :user) (url "")
                              (trust nil) (verified t)
                              (consensus :direct) (confidence 100)
@@ -183,6 +220,7 @@ Updates both the primary passage store and the inverted keyword index."
            (lmdb-put-bytes txn pdbi skey (serialize-passage plist))
            (dolist (tok toks)
              (lmdb-put-bytes txn tdbi (make-passage-tok-key tok slug) +empty-octets+))))))
+    (sync-passage-vector-upsert slug clean-title clean-text)
     plist))
 
 (defun forget-passage (topic &optional (store (ensure-store)))
@@ -207,6 +245,7 @@ Updates both the primary passage store and the inverted keyword index."
              (when found-p
                (store-delete-passage-tokens slug (deserialize-passage old-bytes) store)
                (lmdb-del-bytes txn pdbi skey)
+               (sync-passage-vector-delete slug)
                t))))))))
 
 (defun passage-count (&optional (store (ensure-store)))
@@ -286,6 +325,13 @@ slug or keyword overlap. Uses a single read-only LMDB transaction."
                     (let ((slug (sb-ext:octets-to-string
                                  (subseq k plen) :external-format :utf-8)))
                       (incf (gethash slug hits 0) 10))))))))))
+      ;; 2b. Hybrid semantic vector fusion (matches synonyms, stems & paraphrases!)
+      (dolist (pair (query-passage-vectors query :limit (* limit 2)))
+        (let ((vslug (car pair))
+              (vscore (cdr pair)))
+          (when (and (stringp vslug) (numberp vscore) (>= vscore 18))
+            ;; Boost score by semantic cosine similarity (0..100 -> +18..+80)
+            (incf (gethash vslug hits 0) (max 18 (floor (* vscore 4) 5))))))
       ;; 3. Materialize & rank inside the same read-only transaction
       (maphash
        (lambda (slug kw-score)
@@ -296,7 +342,7 @@ slug or keyword overlap. Uses a single read-only LMDB transaction."
                                           q-toks))
                     (min-needed (if (<= (length q-toks) 1) 1 (ceiling (length q-toks) 2)))
                     (matched-toks (floor kw-score 10)))
-               (when (or (>= kw-score 100) (>= matched-toks min-needed))
+               (when (or (>= kw-score 18) (>= matched-toks min-needed))
                  (push (cons (+ kw-score (* title-hits 15)
                                 (floor (getf p :trust 0) 10))
                              p)

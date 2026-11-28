@@ -25,3 +25,7 @@ searxng/settings.yml
 
 # Personal library PDFs (keep personal textbooks local)
 library/*.pdf
+
+# Personal layer backups & local vector index
+backups/
+data/passage-vectors.sqlite*

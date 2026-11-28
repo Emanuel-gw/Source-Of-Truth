@@ -187,3 +187,67 @@ into native SBCL functions and re-deriving all inferred beliefs."
       (sync-meta-to-lmdb))
     (when *auto-save-path*
       (save-kb-to-file *auto-save-path*))))
+
+;;; --------------------------------------------------------------------------
+;;; Personal Layer Backup & Restore (Kilobytes, independent of 92GB Wikidata!)
+;;; --------------------------------------------------------------------------
+
+(defun export-personal-layer (filepath &key (stream t))
+  "Export ONLY your personal layer (all Verified Passages, Personal Library
+chunks, rules, relations, FORBID constraints, trust scores, and suppressions)
+to FILEPATH without touching the 92 GB base Wikidata triples."
+  (ensure-directories-exist filepath)
+  (let* ((all-passages (list-passages :limit 1000000))
+         (payload (list :format :sot-personal-layer
+                        :version 4
+                        :exported-at (get-universal-time)
+                        :meta (export-meta-plist)
+                        :passages all-passages)))
+    (with-open-file (out filepath
+                         :direction :output
+                         :if-exists :supersede
+                         :if-does-not-exist :create)
+      (with-standard-io-syntax
+        (let ((*package* *sot-package*)
+              (*print-pretty* t))
+          (format out ";;; Source of Truth — Personal Layer Backup (V4)~%")
+          (write payload :stream out)
+          (terpri out))))
+    (when stream
+      (format stream "~&[Backup] Exported personal layer to ~A (~D passage~:P, ~D rule~:P, ~D constraint~:P).~%"
+              filepath (length all-passages) (hash-table-count *rules*) (hash-table-count *constraints*)))
+    (values filepath (length all-passages))))
+
+(defun import-personal-layer (filepath &key (stream t))
+  "Restore a Personal Layer backup from FILEPATH onto the currently open LMDB
+(or memory store) without wiping existing Wikidata triples."
+  (let ((payload
+          (with-open-file (in filepath :direction :input)
+            (with-standard-io-syntax
+              (let ((*read-eval* nil)
+                    (*package* *sot-package*))
+                (read in nil nil))))))
+    (unless (and (listp payload) (eq (getf payload :format) :sot-personal-layer))
+      (error "Invalid personal layer backup file: ~S" filepath))
+    (let ((meta (getf payload :meta))
+          (passages (getf payload :passages))
+          (restored-p 0))
+      (when meta
+        (import-meta-plist meta))
+      (with-store-txn ((ensure-store) :read-only nil)
+        (dolist (p passages)
+          (note (or (getf p :title) (getf p :topic))
+                (getf p :text)
+                :title (getf p :title)
+                :source (or (getf p :source) :user)
+                :url (or (getf p :url) "")
+                :trust (or (getf p :trust) 90)
+                :verified (getf p :verified t)
+                :consensus (or (getf p :consensus) :direct)
+                :confidence (or (getf p :confidence) 100))
+          (incf restored-p))
+        (sync-meta-to-lmdb))
+      (when stream
+        (format stream "~&[Restore] Restored personal layer from ~A (~D passage~:P, ~D rule~:P, ~D constraint~:P).~%"
+                filepath restored-p (hash-table-count *rules*) (hash-table-count *constraints*)))
+      (values restored-p (hash-table-count *rules*) (hash-table-count *constraints*)))))

@@ -3,17 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Source of Truth — Local Research Interface</title>
+  <title>Source of Truth — AI Research Engine</title>
   <style>
     :root {
-      --bg: #0f1117;
-      --panel: #171a23;
-      --border: #262b38;
-      --text: #e6e9f2;
-      --muted: #8b93a7;
+      --bg: #0c0f16;
+      --panel: #141925;
+      --card: #1a2132;
+      --border: #273147;
+      --text: #eef1f8;
+      --muted: #8e9bb5;
       --accent: #6c8cff;
       --green: #3ddc97;
       --amber: #ffb84d;
+      --purple: #b88cff;
+      --red: #ff6b7a;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -25,255 +28,643 @@
       flex-direction: column;
     }
     header {
-      padding: 14px 20px;
+      padding: 12px 20px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
+      flex-wrap: wrap;
     }
-    header h1 { font-size: 1rem; font-weight: 600; letter-spacing: 0.02em; }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    header h1 { font-size: 1.02rem; font-weight: 650; letter-spacing: 0.02em; }
+    .tabs { display: flex; gap: 6px; }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 5px 12px;
+      border-radius: 8px;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .tab-btn.active { background: #212c47; color: #fff; border-color: var(--accent); }
+    .status-row { display: flex; gap: 8px; flex-wrap: wrap; }
     .pill {
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       padding: 4px 10px;
       border-radius: 999px;
-      background: #1e2433;
+      background: #1c2233;
       border: 1px solid var(--border);
       color: var(--muted);
     }
     .pill.ok { color: var(--green); border-color: rgba(61,220,151,0.35); }
-    #chat {
+    .pill.warn { color: var(--amber); border-color: rgba(255,184,77,0.35); }
+    .pill.purple { color: var(--purple); border-color: rgba(184,140,255,0.4); }
+    .pill.red { color: var(--red); border-color: rgba(255,107,122,0.4); }
+
+    main {
       flex: 1;
       overflow-y: auto;
       padding: 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      max-width: 900px;
+      max-width: 960px;
       width: 100%;
       margin: 0 auto;
     }
+    #search-view { display: flex; flex-direction: column; gap: 16px; }
+    #library-view { display: none; flex-direction: column; gap: 14px; }
+
     .msg {
-      padding: 12px 15px;
-      border-radius: 10px;
+      padding: 16px 18px;
+      border-radius: 12px;
       border: 1px solid var(--border);
-      line-height: 1.5;
+      line-height: 1.55;
     }
     .msg.user {
       align-self: flex-end;
-      background: #1d2742;
-      border-color: #2f4378;
-      max-width: 80%;
+      background: #1c2744;
+      border-color: #324a84;
+      max-width: 82%;
+      padding: 10px 15px;
     }
     .msg.bot {
       align-self: flex-start;
       background: var(--panel);
       width: 100%;
     }
-    .msg-meta {
-      font-size: 0.75rem;
-      color: var(--muted);
-      margin-bottom: 6px;
+    .card-header {
       display: flex;
+      align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
     }
-    pre {
+    .badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .meta-right { font-size: 0.75rem; color: var(--muted); display: flex; gap: 10px; align-items: center; }
+    .summary-text {
+      font-size: 0.98rem;
+      color: var(--text);
+      margin-bottom: 10px;
+    }
+    .quote-box {
+      border-left: 3px solid var(--accent);
+      background: rgba(108,140,255,0.08);
+      padding: 8px 12px;
+      border-radius: 0 8px 8px 0;
+      font-size: 0.88rem;
+      color: #d6def5;
+      margin-bottom: 10px;
+    }
+    .reasoning-box {
+      font-size: 0.82rem;
+      color: var(--muted);
+      background: #10141f;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin-bottom: 12px;
+    }
+    .sources-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 8px;
+      margin-top: 8px;
+      margin-bottom: 8px;
+    }
+    .source-card {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      text-decoration: none;
+      color: var(--text);
+      transition: border-color 0.15s, transform 0.1s;
+    }
+    .source-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .source-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .source-domain { font-size: 0.84rem; font-weight: 600; color: #dbe4ff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .source-sub { font-size: 0.74rem; color: var(--muted); display: flex; justify-content: space-between; }
+    .raw-toggle {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 0.75rem;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+    pre.raw-out {
+      margin-top: 8px;
+      padding: 10px;
+      background: #0d1018;
+      border: 1px solid var(--border);
+      border-radius: 8px;
       white-space: pre-wrap;
       word-break: break-word;
       font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
-      font-size: 0.88rem;
-      color: var(--text);
+      font-size: 0.82rem;
+      color: #c8d2ea;
     }
-    .examples {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 8px;
+    .local-list { list-style: none; display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; }
+    .local-list li {
+      background: var(--card);
+      border: 1px solid var(--border);
+      padding: 7px 11px;
+      border-radius: 8px;
+      font-size: 0.9rem;
     }
+    .examples { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
     .chip {
-      background: #1d2230;
+      background: #1b2234;
       border: 1px solid var(--border);
       color: var(--muted);
-      padding: 6px 10px;
+      padding: 6px 11px;
       border-radius: 8px;
       font-size: 0.8rem;
       cursor: pointer;
     }
     .chip:hover { color: var(--text); border-color: var(--accent); }
+
     footer {
       background: var(--panel);
       border-top: 1px solid var(--border);
       padding: 12px 20px 16px;
     }
     .controls {
-      max-width: 900px;
+      max-width: 960px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
       gap: 10px;
     }
-    .modes {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .modes { display: flex; flex-wrap: wrap; gap: 6px; }
     .mode-btn {
-      background: #1b202e;
+      background: #1b2131;
       border: 1px solid var(--border);
       color: var(--muted);
       padding: 5px 11px;
-      border-radius: 6px;
+      border-radius: 7px;
       font-size: 0.8rem;
       cursor: pointer;
     }
-    .mode-btn.active {
-      background: var(--accent);
-      color: #fff;
-      border-color: var(--accent);
-      font-weight: 600;
+    .mode-btn.active { background: #24335a; color: #fff; border-color: var(--accent); }
+    .ctx-toggle {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      color: var(--muted);
     }
-    form { display: flex; gap: 8px; }
+    .input-row { display: flex; gap: 10px; }
     input[type="text"] {
       flex: 1;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      color: var(--text);
       padding: 11px 14px;
-      border-radius: 8px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: #0d1018;
+      color: var(--text);
       font-size: 0.95rem;
       outline: none;
     }
     input[type="text"]:focus { border-color: var(--accent); }
-    button[type="submit"] {
+    button.send {
+      padding: 0 22px;
+      border-radius: 9px;
+      border: none;
       background: var(--accent);
       color: #fff;
-      border: none;
-      padding: 0 20px;
-      border-radius: 8px;
       font-weight: 600;
       cursor: pointer;
     }
-    button[type="submit"]:disabled { opacity: 0.5; cursor: wait; }
+    button.send:disabled { opacity: 0.5; cursor: not-allowed; }
+    .lib-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .lib-title { font-weight: 600; font-size: 0.96rem; margin-bottom: 6px; color: #e4ebff; }
+    .lib-text { font-size: 0.88rem; color: #cfd6e8; margin-bottom: 6px; }
+    .lib-url { font-size: 0.78rem; color: var(--accent); word-break: break-all; }
   </style>
 </head>
 <body>
   <header>
-    <h1>Source of Truth — Research Console</h1>
-    <div id="status-pill" class="pill">Connecting...</div>
+    <div class="brand">
+      <h1>Source of Truth · AI Search</h1>
+      <div class="tabs">
+        <button class="tab-btn active" id="tab-search">AI Search</button>
+        <button class="tab-btn" id="tab-library">Personal Library</button>
+      </div>
+    </div>
+    <div class="status-row">
+      <span id="db-pill" class="pill">LMDB: connecting…</span>
+      <span id="llm-pill" class="pill">LLM: checking…</span>
+      <span class="pill ok">Read-Only Safe</span>
+    </div>
   </header>
 
-  <main id="chat">
-    <div class="msg bot">
-      <div class="msg-meta"><span>System</span><span>Read-Only Mode (Raw Lisp Disabled)</span></div>
-      <pre>Ask any plain-English question in Smart mode (checks local 943M-fact LMDB first, falls back to trusted_sources.txt online), or switch to Local Ask (&lt;1 ms) / Force Online.</pre>
-      <div class="examples">
-        <button class="chip" data-mode="smart">Where was Albert Einstein born?</button>
-        <button class="chip" data-mode="smart">Does Earth orbit the Sun?</button>
-        <button class="chip" data-mode="ask">france capital ?c</button>
-        <button class="chip" data-mode="find">mercury</button>
-        <button class="chip" data-mode="online">Did the Roman Empire fall in 476 AD?</button>
+  <main>
+    <div id="search-view">
+      <div class="msg bot">
+        <div class="card-header">
+          <div class="badges"><span class="pill ok">943M Facts + Passages + Multi-Source Consensus</span></div>
+        </div>
+        <div class="summary-text">
+          Ask any question in plain English. Facts check your local <b>943M-fact LMDB</b> first (&lt;1 ms, offline), explanations check your <b>Verified Passage Store &amp; Personal Library</b>, and unknown topics run <b>Multi-Source Consensus</b> with clickable citations and zero citation laundering.
+        </div>
+        <div class="examples">
+          <span class="chip" data-mode="smart" data-q="Where was Albert Einstein born?">Where was Albert Einstein born?</span>
+          <span class="chip" data-mode="smart" data-q="What is Silicon Dangling Bonds?">What is Silicon Dangling Bonds?</span>
+          <span class="chip" data-mode="smart" data-q="What is Cu number on the periodic table?">What is Cu atomic number?</span>
+          <span class="chip" data-mode="online" data-q="pluto is-a planet">Verify: pluto is-a planet</span>
+          <span class="chip" data-mode="lookup" data-q="silicon dangling bonds">Search Local Library</span>
+        </div>
       </div>
+    </div>
+
+    <div id="library-view">
+      <div style="display:flex; gap:10px;">
+        <input id="lib-filter" type="text" placeholder="Filter stored passages & textbooks…" />
+        <button class="tab-btn" id="lib-refresh">Refresh</button>
+      </div>
+      <div id="lib-list"></div>
     </div>
   </main>
 
-  <footer>
+  <footer id="search-footer">
     <div class="controls">
-      <div class="modes">
-        <button class="mode-btn active" data-mode="smart">Smart (Local → Online)</button>
-        <button class="mode-btn" data-mode="ask">Local Ask (&lt;1ms)</button>
-        <button class="mode-btn" data-mode="online">Force Online</button>
-        <button class="mode-btn" data-mode="find">Find Entity</button>
-        <button class="mode-btn" data-mode="inspect">Inspect</button>
-        <button class="mode-btn" data-mode="explain">Explain</button>
+      <div class="toolbar">
+        <div class="modes">
+          <button class="mode-btn active" data-mode="smart">AI Search (q)</button>
+          <button class="mode-btn" data-mode="define">Define / Passage</button>
+          <button class="mode-btn" data-mode="online">Multi-Source Verify</button>
+          <button class="mode-btn" data-mode="ask">Local Graph (ask)</button>
+          <button class="mode-btn" data-mode="lookup">Library Lookup</button>
+          <button class="mode-btn" data-mode="find">Find Entity</button>
+          <button class="mode-btn" data-mode="explain">Explain</button>
+        </div>
+        <label class="ctx-toggle">
+          <input type="checkbox" id="followup-toggle" />
+          <span>1-Turn Follow-up</span>
+          <button type="button" class="raw-toggle" id="clear-ctx" style="display:none;">Reset</button>
+        </label>
       </div>
-      <form id="query-form">
-        <input id="query-input" type="text" placeholder="Ask a question or triple (e.g. Where was Einstein born?)" autocomplete="off" />
-        <button id="send-btn" type="submit">Send</button>
+      <form id="form" class="input-row">
+        <input id="input" type="text" placeholder="Ask a question, look up a textbook concept, or verify a claim…" autocomplete="off" />
+        <button id="send" class="send" type="submit">Search</button>
       </form>
     </div>
   </footer>
 
   <script>
-    let currentMode = "smart";
-    const chat = document.getElementById("chat");
-    const form = document.getElementById("query-form");
-    const input = document.getElementById("query-input");
-    const sendBtn = document.getElementById("send-btn");
-    const statusPill = document.getElementById("status-pill");
+    const searchView = document.getElementById("search-view");
+    const libraryView = document.getElementById("library-view");
+    const searchFooter = document.getElementById("search-footer");
+    const form = document.getElementById("form");
+    const input = document.getElementById("input");
+    const sendBtn = document.getElementById("send");
+    const dbPill = document.getElementById("db-pill");
+    const llmPill = document.getElementById("llm-pill");
+    const followupToggle = document.getElementById("followup-toggle");
+    const clearCtxBtn = document.getElementById("clear-ctx");
 
-    function setMode(mode) {
-      currentMode = mode;
-      document.querySelectorAll(".mode-btn").forEach(b => {
-        b.classList.toggle("active", b.dataset.mode === mode);
-      });
+    let currentMode = "smart";
+    let lastTopic = "";
+    let cachedLibraryRaw = "";
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
     }
 
-    document.querySelectorAll(".mode-btn").forEach(b => {
-      b.addEventListener("click", () => setMode(b.dataset.mode));
+    function safeHref(url) {
+      const u = String(url || "").trim();
+      if (/^https?:\/\//i.test(u)) return u;
+      return "";
+    }
+
+    // Tabs
+    document.getElementById("tab-search").addEventListener("click", () => {
+      document.getElementById("tab-search").classList.add("active");
+      document.getElementById("tab-library").classList.remove("active");
+      searchView.style.display = "flex";
+      searchFooter.style.display = "block";
+      libraryView.style.display = "none";
+    });
+    document.getElementById("tab-library").addEventListener("click", () => {
+      document.getElementById("tab-library").classList.add("active");
+      document.getElementById("tab-search").classList.remove("active");
+      searchView.style.display = "none";
+      searchFooter.style.display = "none";
+      libraryView.style.display = "flex";
+      loadLibrary();
     });
 
-    document.querySelectorAll(".chip").forEach(c => {
-      c.addEventListener("click", () => {
-        setMode(c.dataset.mode);
-        input.value = c.textContent;
-        form.requestSubmit();
+    document.querySelectorAll(".mode-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".mode-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentMode = btn.dataset.mode;
+        input.focus();
       });
     });
 
-    function addMsg(role, metaLeft, metaRight, text) {
+    clearCtxBtn.addEventListener("click", () => {
+      lastTopic = "";
+      clearCtxBtn.style.display = "none";
+    });
+
+    document.querySelectorAll(".chip").forEach(chip => {
+      chip.addEventListener("click", () => {
+        currentMode = chip.dataset.mode;
+        document.querySelectorAll(".mode-btn").forEach(b => {
+          b.classList.toggle("active", b.dataset.mode === currentMode);
+        });
+        input.value = chip.dataset.q;
+        form.dispatchEvent(new Event("submit"));
+      });
+    });
+
+    function parseBotOutput(raw) {
+      const lines = raw.split(/\r?\n/);
+      const res = {
+        kind: "plain",
+        router: "",
+        reasoning: "",
+        verdict: "",
+        consensus: "",
+        primary: "",
+        primaryUrl: "",
+        quote: "",
+        summary: "",
+        sources: [],
+        localItems: [],
+        passages: [],
+      };
+
+      if (raw.includes("=== Stateless Multi-Source Verification:")) {
+        res.kind = "consensus";
+        for (const line of lines) {
+          const t = line.trim();
+          if (t.startsWith("[Router]") || t.startsWith("[Smart]")) res.router = t;
+          else if (t.startsWith("Reasoning:")) res.reasoning = t.slice(10).trim();
+          else if (t.startsWith("Verdict:")) res.verdict = t.slice(8).trim();
+          else if (t.startsWith("Consensus:")) res.consensus = t.slice(10).trim();
+          else if (t.startsWith("Primary:")) res.primary = t.slice(8).trim();
+          else if (t.startsWith("URL:")) res.primaryUrl = t.slice(4).trim();
+          else if (t.startsWith("Quote:")) res.quote = t.slice(6).trim().replace(/^"|"$/g, "");
+          else if (t.startsWith("Summary:")) res.summary = t.slice(8).trim();
+          else {
+            const m = t.match(/^-\s+\[(VERIFIED|UNVERIFIED)\]\s+([^\s]+)\s+\(trust=(\d+)\)\s+->\s+([^\s|]+)(?:\s*\|\s*(.+))?$/);
+            if (m) {
+              res.sources.push({
+                verified: m[1] === "VERIFIED",
+                domain: m[2],
+                trust: Number(m[3]),
+                verdict: m[4],
+                url: (m[5] || "").trim(),
+              });
+            }
+          }
+        }
+        return res;
+      }
+
+      if (raw.includes("[Local Source of Truth]")) {
+        res.kind = "local-graph";
+        for (const line of lines) {
+          const t = line.trim();
+          if (t.startsWith("[Router]") || t.startsWith("[Smart]")) res.router = t;
+          else if (t.startsWith("- ")) res.localItems.push(t.slice(2));
+          else if (t === "TRUE" || t.startsWith("TRUE ")) res.localItems.push(t);
+        }
+        return res;
+      }
+
+      if (raw.includes("[Local Verified Passage") || raw.includes("Stored Verified Passages")) {
+        res.kind = "local-passage";
+        let cur = null;
+        for (const line of lines) {
+          const m = line.match(/^\s+\[(VERIFIED|UNVERIFIED)\]\s+(.+?)\s+\(source=([^,]+),\s*trust=(\d+)(?:,\s*([^,)]+))?(?:,\s*conf=(\d+)%)?\)/);
+          if (m) {
+            cur = { verified: m[1] === "VERIFIED", title: m[2], source: m[3], trust: m[4], text: "", url: "" };
+            res.passages.push(cur);
+          } else if (cur && line.trim().startsWith("URL:")) {
+            cur.url = line.trim().slice(4).trim();
+          } else if (cur && line.startsWith("    ") && line.trim()) {
+            cur.text += (cur.text ? " " : "") + line.trim();
+          }
+        }
+        return res;
+      }
+
+      return res;
+    }
+
+    function renderBotCard(raw, mode, elapsedMs) {
+      const parsed = parseBotOutput(raw);
       const div = document.createElement("div");
-      div.className = "msg " + role;
-      const meta = document.createElement("div");
-      meta.className = "msg-meta";
-      meta.innerHTML = `<span>${metaLeft}</span><span>${metaRight}</span>`;
-      const pre = document.createElement("pre");
-      pre.textContent = text;
-      div.appendChild(meta);
-      div.appendChild(pre);
-      chat.appendChild(div);
-      chat.scrollTop = chat.scrollHeight;
-      return pre;
+      div.className = "msg bot";
+
+      let badgesHtml = "";
+      let bodyHtml = "";
+
+      if (parsed.kind === "consensus") {
+        const isSynth = parsed.consensus.startsWith("LLM_SYNTHESIS");
+        const isLlmOnly = parsed.consensus.startsWith("LLM_ONLY");
+        const isAgreed = parsed.consensus.startsWith("AGREED") || parsed.consensus.startsWith("MAJORITY");
+        const pillCls = isAgreed ? "ok" : (isSynth ? "purple" : (isLlmOnly ? "red" : "warn"));
+        badgesHtml = `
+          <span class="pill ${pillCls}">${esc(parsed.verdict || "RESULT")}</span>
+          <span class="pill ${pillCls}">${esc(parsed.consensus)}</span>
+          ${parsed.primary ? `<span class="pill">Primary: ${esc(parsed.primary)}</span>` : ""}
+        `;
+        if (parsed.summary) bodyHtml += `<div class="summary-text">${esc(parsed.summary)}</div>`;
+        if (parsed.quote) bodyHtml += `<div class="quote-box">“${esc(parsed.quote)}”</div>`;
+        if (parsed.reasoning) bodyHtml += `<div class="reasoning-box"><b>Reasoning:</b> ${esc(parsed.reasoning)}</div>`;
+
+        const cards = [];
+        if (parsed.sources.length) {
+          for (const s of parsed.sources) {
+            const href = safeHref(s.url);
+            const badge = s.verified
+              ? `<span class="pill ok" style="padding:2px 7px;font-size:0.68rem;">VERIFIED</span>`
+              : `<span class="pill warn" style="padding:2px 7px;font-size:0.68rem;">UNVERIFIED</span>`;
+            const tag = href ? `a href="${esc(href)}" target="_blank" rel="noopener noreferrer"` : "div";
+            const endTag = href ? "a" : "div";
+            cards.push(`
+              <${tag} class="source-card">
+                <div class="source-top">
+                  <span class="source-domain">${esc(s.domain)}</span>
+                  ${badge}
+                </div>
+                <div class="source-sub">
+                  <span>trust=${s.trust}</span>
+                  <span>${esc(s.verdict)}</span>
+                </div>
+              </${endTag}>
+            `);
+          }
+        } else if (safeHref(parsed.primaryUrl)) {
+          cards.push(`
+            <a href="${esc(safeHref(parsed.primaryUrl))}" target="_blank" rel="noopener noreferrer" class="source-card">
+              <div class="source-top"><span class="source-domain">${esc(parsed.primary)}</span></div>
+              <div class="source-sub"><span>Open source ↗</span></div>
+            </a>
+          `);
+        }
+        if (cards.length) {
+          bodyHtml += `<div class="sources-grid">${cards.join("")}</div>`;
+        }
+      } else if (parsed.kind === "local-graph") {
+        badgesHtml = `<span class="pill ok">LOCAL LMDB · VERIFIED</span>`;
+        if (parsed.router) bodyHtml += `<div class="reasoning-box">${esc(parsed.router)}</div>`;
+        if (parsed.localItems.length) {
+          bodyHtml += `<ul class="local-list">${parsed.localItems.map(i => `<li>${esc(i)}</li>`).join("")}</ul>`;
+        }
+      } else if (parsed.kind === "local-passage" && parsed.passages.length) {
+        badgesHtml = `<span class="pill ok">LOCAL VERIFIED PASSAGE · OFFLINE</span>`;
+        for (const p of parsed.passages) {
+          const href = safeHref(p.url);
+          bodyHtml += `
+            <div class="lib-card" style="margin-bottom:8px;">
+              <div class="lib-title">${esc(p.title)} <span class="pill ok" style="margin-left:6px;">${esc(p.source)} · trust=${esc(p.trust)}</span></div>
+              <div class="lib-text">${esc(p.text)}</div>
+              ${href ? `<a class="lib-url" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)} ↗</a>`
+                     : (p.url ? `<div class="lib-url">${esc(p.url)}</div>` : "")}
+            </div>
+          `;
+        }
+      } else {
+        badgesHtml = `<span class="pill">${esc(mode.toUpperCase())}</span>`;
+        bodyHtml = `<pre class="raw-out" style="margin-top:0;">${esc(raw || "(no output)")}</pre>`;
+      }
+
+      const rawId = "raw-" + Math.random().toString(36).slice(2, 9);
+      div.innerHTML = `
+        <div class="card-header">
+          <div class="badges">${badgesHtml}</div>
+          <div class="meta-right">
+            <span>${elapsedMs} ms</span>
+            ${parsed.kind !== "plain" ? `<button type="button" class="raw-toggle" data-target="${rawId}">Raw</button>` : ""}
+          </div>
+        </div>
+        ${bodyHtml}
+        ${parsed.kind !== "plain" ? `<pre id="${rawId}" class="raw-out" style="display:none;">${esc(raw)}</pre>` : ""}
+      `;
+
+      const toggleBtn = div.querySelector(".raw-toggle");
+      if (toggleBtn) {
+        toggleBtn.addEventListener("click", () => {
+          const pre = document.getElementById(rawId);
+          pre.style.display = pre.style.display === "none" ? "block" : "none";
+        });
+      }
+      searchView.appendChild(div);
+      searchView.parentElement.scrollTop = searchView.parentElement.scrollHeight;
     }
 
     async function refreshStatus() {
       try {
         const res = await fetch("/api/status");
         const data = await res.json();
-        const m = data.status.match(/Beliefs:\s+([\d,]+)/);
-        const beliefs = m ? m[1] : "?";
-        statusPill.textContent = `${beliefs} beliefs · LLM ${data.llm_online ? "Online" : "Warming..."}`;
-        statusPill.classList.add("ok");
+        const bm = (data.status || "").match(/Beliefs:\s+([\d,]+)/);
+        const pm = (data.status || "").match(/Passages:\s+([\d,]+)/);
+        dbPill.textContent = `LMDB: ${bm ? bm[1] : "?"} facts · ${pm ? pm[1] : "0"} passages`;
+        dbPill.className = "pill ok";
+        llmPill.textContent = data.llm_online ? "LLM: online" : "LLM: warming up…";
+        llmPill.className = data.llm_online ? "pill ok" : "pill warn";
       } catch {
-        statusPill.textContent = "Server Offline";
+        dbPill.textContent = "Server offline";
+        dbPill.className = "pill red";
       }
     }
 
+    async function loadLibrary() {
+      const container = document.getElementById("lib-list");
+      container.innerHTML = `<div class="pill">Loading stored passages…</div>`;
+      try {
+        const res = await fetch("/api/passages");
+        const data = await res.json();
+        cachedLibraryRaw = data.output || "";
+        renderLibraryList();
+      } catch (e) {
+        container.innerHTML = `<div class="pill red">Failed to load library: ${esc(e)}</div>`;
+      }
+    }
+
+    function renderLibraryList() {
+      const container = document.getElementById("lib-list");
+      const q = (document.getElementById("lib-filter").value || "").toLowerCase().trim();
+      const parsed = parseBotOutput(cachedLibraryRaw);
+      const items = parsed.passages.filter(p => !q || (p.title + " " + p.text + " " + p.source).toLowerCase().includes(q));
+      if (!items.length) {
+        container.innerHTML = `<div class="lib-card"><div class="lib-text" style="color:var(--muted);">No local passages found yet. Drop PDFs/Markdown into <code>library/</code> and run <code>ingest</code> in <code>./sot</code>, or run <code>define &lt;topic&gt; save</code>.</div></div>`;
+        return;
+      }
+      container.innerHTML = items.map(p => {
+        const href = safeHref(p.url);
+        return `
+          <div class="lib-card" style="margin-bottom:10px;">
+            <div class="lib-title">${esc(p.title)} <span class="pill ok" style="margin-left:6px;">${esc(p.source)} · trust=${esc(p.trust)}</span></div>
+            <div class="lib-text">${esc(p.text)}</div>
+            ${href ? `<a class="lib-url" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)} ↗</a>`
+                   : (p.url ? `<div class="lib-url">${esc(p.url)}</div>` : "")}
+          </div>
+        `;
+      }).join("");
+    }
+
+    document.getElementById("lib-filter").addEventListener("input", renderLibraryList);
+    document.getElementById("lib-refresh").addEventListener("click", loadLibrary);
+
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const text = input.value.trim();
-      if (!text) return;
+      const rawText = input.value.trim();
+      if (!rawText) return;
+
+      const queryToSend = (followupToggle.checked && lastTopic && currentMode === "smart")
+        ? `${rawText} (regarding: ${lastTopic})`
+        : rawText;
+
+      const udiv = document.createElement("div");
+      udiv.className = "msg user";
+      udiv.textContent = rawText;
+      searchView.appendChild(udiv);
       input.value = "";
-      addMsg("user", `You (${currentMode})`, "", text);
-      const outPre = addMsg("bot", "Source of Truth", "thinking...", "...");
       sendBtn.disabled = true;
+
+      const loading = document.createElement("div");
+      loading.className = "msg bot";
+      loading.innerHTML = `<span class="pill warn">Searching local LMDB &amp; multi-source consensus…</span>`;
+      searchView.appendChild(loading);
+      searchView.parentElement.scrollTop = searchView.parentElement.scrollHeight;
+
       try {
         const res = await fetch("/api/query", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: currentMode, input: text }),
+          body: JSON.stringify({ mode: currentMode, input: queryToSend }),
         });
         const data = await res.json();
-        const metaRight = outPre.parentElement.querySelector(".msg-meta span:last-child");
-        if (data.ok) {
-          metaRight.textContent = `${data.mode} · ${data.elapsed_ms} ms`;
-          outPre.textContent = data.output || "(empty)";
+        loading.remove();
+        if (!data.ok) {
+          renderBotCard(`[Error ${res.status}] ${data.error}`, currentMode, 0);
         } else {
-          metaRight.textContent = `blocked (${res.status})`;
-          outPre.textContent = data.error || "Error";
+          lastTopic = rawText;
+          if (followupToggle.checked) clearCtxBtn.style.display = "inline";
+          renderBotCard(data.output, data.mode, data.elapsed_ms);
         }
       } catch (err) {
-        outPre.textContent = "Network error: " + err;
+        loading.remove();
+        renderBotCard(`Network error: ${err}`, currentMode, 0);
       } finally {
         sendBtn.disabled = false;
         input.focus();
@@ -281,6 +672,7 @@
     });
 
     refreshStatus();
+    setInterval(refreshStatus, 15000);
   </script>
 </body>
 </html>

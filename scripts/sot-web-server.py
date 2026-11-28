@@ -171,6 +171,9 @@ def make_handler(worker: SotWorker):
             elif self.path == "/api/conflicts":
                 out = worker.run("conflicts")
                 self.send_json(200, {"ok": True, "output": out})
+            elif self.path == "/api/passages":
+                out = worker.run("passages")
+                self.send_json(200, {"ok": True, "output": out})
             else:
                 self.send_json(404, {"ok": False, "error": "Not found"})
 

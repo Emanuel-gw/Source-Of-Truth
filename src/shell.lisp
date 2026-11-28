@@ -50,6 +50,7 @@
   (format t "  resolve <id> keep <S P O>        Resolve conflict #id by keeping <S P O>~%")
   (format t "  resolve <id> by trust            Auto-resolve conflict #id using source trust~%")
   (format t "  save <file> / load <file>        Save or load a portable .lisp snapshot~%")
+  (format t "  backup <file> / restore <file>   Export/import ONLY your personal layer (passages/rules/trust)~%")
   (format t "  (<lisp-form>)                    Run any raw Lisp expression directly~%")
   (format t "  quit / exit                      Close KB cleanly and exit~%~%"))
 
@@ -158,7 +159,7 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand (capped to avoid E2B
 
 (defparameter *shell-write-commands*
   '("tell" "assign" "forget" "note" "ingest" "forget-note"
-    "rule" "except" "forbid" "learn" "resolve" "save" "load")
+    "rule" "except" "forbid" "learn" "resolve" "save" "load" "backup" "restore")
   "Commands blocked when HANDLE-SHELL-COMMAND runs with :READ-ONLY T.")
 
 (defun handle-shell-command (line &key (allow-eval t) (read-only nil))
@@ -395,6 +396,13 @@ When :READ-ONLY T, all mutating verbs and :APPLY/:SAVE flags are rejected."
          (multiple-value-bind (nb nr nc) (load-kb rest)
            (format t "~&Loaded ~A (~D beliefs, ~D rules, ~D conflicts).~%"
                    rest nb nr nc)))
+        ((string-equal cmd "backup")
+         (let ((target (if (plusp (length rest)) rest "backups/sot-personal.lisp")))
+           (export-personal-layer target :stream t)))
+        ((string-equal cmd "restore")
+         (if (zerop (length rest))
+             (format t "~&Usage: restore <personal-backup-file.lisp>~%")
+             (import-personal-layer rest :stream t)))
         (t
          (format t "~&Unknown command ~S. Type 'help' for a list of commands.~%" cmd))))))
 
