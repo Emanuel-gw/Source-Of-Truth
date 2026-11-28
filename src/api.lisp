@@ -400,8 +400,13 @@ Returns a list of (entity-id :types (...) :description ...)."
        open conflict check) -> Local Passages -> Stateless Multi-Source Consensus.
     3. :FACT    ('Where was Einstein born?') -> Local 943M-fact Triple Graph
        -> Local Passages -> Stateless Multi-Source Consensus."
+  (let ((script (resolve-llm-script "translate-query.py")))
+    (unless script
+      (when stream
+        (format stream "~&[Offline] SoT-LLM not found (set SOT_LLM_DIR or clone sibling ../SoT-LLM).~%"))
+      (return-from smart-ask (values nil :offline)))
   (let* ((output (uiop:run-program
-                  (list "python3" "scripts/translate-query.py" english-question)
+                  (list "python3" script english-question)
                   :output :string
                   :ignore-error-status nil))
          (plist (with-standard-io-syntax
@@ -485,7 +490,7 @@ Returns a list of (entity-id :types (...) :description ...)."
                        (progn
                          (when stream
                            (format stream "~&[Router] Not found in local DB -> verifying online via multi-source consensus...~%"))
-                         (values (verify english-question :apply nil :stream stream) :online)))))))))))
+                         (values (verify english-question :apply nil :stream stream) :online))))))))))))
 
 (defun define (topic &key (save nil) (stream t))
   "VERB + EVERYTHING ELSE concept/passage lookup:
@@ -531,6 +536,11 @@ to verify CLAIM strictly against domains listed in trusted_sources.txt.
 Returns the verdict plist. When :APPLY T and CLAIM is a 3-word triple, updates
 the Source of Truth automatically using the trusted domain's score and temporal
 bounds."
+  (let ((script (resolve-llm-script "verify-claim.py")))
+    (unless script
+      (when stream
+        (format stream "~&[Offline] SoT-LLM not found (set SOT_LLM_DIR or clone sibling ../SoT-LLM).~%"))
+      (return-from verify nil))
   (let* ((claim-str (if (stringp claim)
                         claim
                         (format nil "~{~A~^ ~}" claim)))
@@ -546,7 +556,7 @@ bounds."
                                    tok)))
                            (tokenize-string claim-str))))
          (output (uiop:run-program
-                  (list "python3" "scripts/verify-claim.py" "--sexp" search-str)
+                  (list "python3" script "--sexp" search-str)
                   :output :string
                   :ignore-error-status nil))
          (plist (with-standard-io-syntax
@@ -642,7 +652,7 @@ bounds."
                   (when stream
                     (format stream "  [Saved Passage] Stored verified passage locally in LMDB (slug: ~A).~%"
                             (canonical-passage-slug claim-str))))))))
-    plist))
+    plist)))
 
 (defun status (&key (stream t))
   "Print a full overview of the Knowledge Base: backend, rules, relations,

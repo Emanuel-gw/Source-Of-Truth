@@ -31,15 +31,17 @@ import urllib.error
 import urllib.request
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LLM_DIR = os.environ.get("SOT_LLM_DIR", os.path.abspath(os.path.join(ROOT_DIR, "..", "SoT-LLM")))
+WEB_DIR = os.environ.get("SOT_WEB_DIR", os.path.abspath(os.path.join(ROOT_DIR, "..", "SoT-Web")))
 WIKIDATA_LMDB = os.path.join(ROOT_DIR, "data", "wikidata-full.lmdb")
 
 # Load Python modules under test
 translate_mod = SourceFileLoader(
-    "translate_query", os.path.join(ROOT_DIR, "scripts", "translate-query.py")
+    "translate_query", os.path.join(LLM_DIR, "scripts", "translate-query.py")
 ).load_module()
 
 verify_mod = SourceFileLoader(
-    "verify_claim", os.path.join(ROOT_DIR, "scripts", "verify-claim.py")
+    "verify_claim", os.path.join(LLM_DIR, "scripts", "verify-claim.py")
 ).load_module()
 
 
@@ -386,7 +388,7 @@ def run_cat1_router() -> CategoryReport:
     for q, expected_intent in cli_checks:
         try:
             out = subprocess.check_output(
-                ["python3", os.path.join(ROOT_DIR, "scripts", "translate-query.py"), q],
+                ["python3", os.path.join(LLM_DIR, "scripts", "translate-query.py"), q],
                 cwd=ROOT_DIR, text=True, timeout=60,
             ).strip()
             m = re.search(r":INTENT\s+:(\w+)", out)
@@ -1187,7 +1189,7 @@ def run_cat4_http() -> CategoryReport:
     port = 8095
     proc = subprocess.Popen(
         [
-            "python3", os.path.join(ROOT_DIR, "scripts", "sot-web-server.py"),
+            "python3", os.path.join(WEB_DIR, "scripts", "sot-web-server.py"),
             "--host", "127.0.0.1",
             "--port", str(port),
             "--db", WIKIDATA_LMDB,
@@ -1408,7 +1410,7 @@ def run_cat5_live_e2e() -> CategoryReport:
         t0 = time.perf_counter()
         try:
             tr = subprocess.check_output(
-                ["python3", os.path.join(ROOT_DIR, "scripts", "translate-query.py"), q],
+                ["python3", os.path.join(LLM_DIR, "scripts", "translate-query.py"), q],
                 cwd=ROOT_DIR, text=True, timeout=60,
             ).strip()
             tr_ms = (time.perf_counter() - t0) * 1000.0
@@ -1418,7 +1420,7 @@ def run_cat5_live_e2e() -> CategoryReport:
 
             t1 = time.perf_counter()
             v_out = subprocess.check_output(
-                ["python3", os.path.join(ROOT_DIR, "scripts", "verify-claim.py"), q],
+                ["python3", os.path.join(LLM_DIR, "scripts", "verify-claim.py"), q],
                 cwd=ROOT_DIR, text=True, timeout=120,
             ).strip()
             v_ms = (time.perf_counter() - t1) * 1000.0

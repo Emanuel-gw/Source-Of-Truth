@@ -381,16 +381,19 @@ When :READ-ONLY T, all mutating verbs and :APPLY/:SAVE flags are rejected."
              (format t "~&Usage: restore <personal-backup-file.lisp>~%")
              (import-personal-layer rest :stream t)))
         ((string-equal cmd "model")
-         (if (zerop (length rest))
-             (let ((out (uiop:run-program '("python3" "scripts/model-manager.py" "list")
-                                          :output :string :ignore-error-status t)))
-               (write-string out))
-             (if read-only
-                 (format t "~&[Forbidden] Switching models is disabled in read-only mode.~%")
-                 (let ((out (uiop:run-program (list "python3" "scripts/model-manager.py" "switch" rest)
-                                              :output :string :error-output :output
-                                              :ignore-error-status t)))
-                   (write-string out)))))
+         (let ((script (resolve-llm-script "model-manager.py")))
+           (if (null script)
+               (format t "~&[Offline] SoT-LLM not found (set SOT_LLM_DIR or clone sibling ../SoT-LLM).~%")
+               (if (zerop (length rest))
+                   (let ((out (uiop:run-program (list "python3" script "list")
+                                                :output :string :ignore-error-status t)))
+                     (write-string out))
+                   (if read-only
+                       (format t "~&[Forbidden] Switching models is disabled in read-only mode.~%")
+                       (let ((out (uiop:run-program (list "python3" script "switch" rest)
+                                                    :output :string :error-output :output
+                                                    :ignore-error-status t)))
+                         (write-string out)))))))
         (t
          (format t "~&Unknown command ~S. Type 'help' for a list of commands.~%" cmd))))))
 

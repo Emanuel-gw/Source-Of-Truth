@@ -2,6 +2,7 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LLM_DIR="${SOT_LLM_DIR:-$DIR/../SoT-LLM}"
 KB_PATH="$DIR/data/wikidata-full.lmdb/"
 LLM_PORT="${SOT_LLM_PORT:-8089}"
 MODEL_ARG=""
@@ -20,18 +21,23 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -n "$MODEL_ARG" ]; then
-  python3 "$DIR/scripts/model-manager.py" switch "$MODEL_ARG"
-else
-  MODEL_PATH="${SOT_LLM_MODEL:-$DIR/runner/models/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf}"
-  # Auto-warm the local stateless LLM runner in the background if installed and not yet running
-  if [ -x "$DIR/runner/bin/llama-server" ] && [ -f "$MODEL_PATH" ] && command -v curl >/dev/null 2>&1; then
+  if [ -f "$LLM_DIR/scripts/model-manager.py" ]; then
+    python3 "$LLM_DIR/scripts/model-manager.py" switch "$MODEL_ARG"
+  else
+    echo "[Offline] SoT-LLM not found at $LLM_DIR (set SOT_LLM_DIR to enable model switching)." >&2
+  fi
+elif [ -d "$LLM_DIR/runner" ]; then
+  MODEL_PATH="${SOT_LLM_MODEL:-$LLM_DIR/runner/models/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf}"
+  # Auto-warm the optional local stateless LLM runner in the background if installed and not yet running
+  if [ -x "$LLM_DIR/runner/bin/llama-server" ] && [ -f "$MODEL_PATH" ] && command -v curl >/dev/null 2>&1; then
     if ! curl -sf "http://127.0.0.1:$LLM_PORT/health" >/dev/null 2>&1; then
-      nohup bash "$DIR/runner/start-runner.sh" "$MODEL_PATH" >>"$DIR/runner/llama-server.log" 2>&1 &
+      nohup bash "$LLM_DIR/runner/start-runner.sh" "$MODEL_PATH" >>"$LLM_DIR/runner/llama-server.log" 2>&1 &
     fi
   fi
 fi
 
 export SOT_ROOT_DIR="$DIR"
+export SOT_LLM_DIR="$LLM_DIR"
 export SOT_CLI_DB="$KB_PATH"
 exec sbcl --noinform --disable-debugger \
   --eval '(require :asdf)' \

@@ -135,40 +135,68 @@ safely bounded under LMDB's 511-byte key limit."
 
 (defparameter *enable-semantic-vectors* t
   "When T on LMDB stores, NOTE/FORGET-PASSAGE/LOOKUP also sync with the
-hybrid semantic vector index (scripts/passage-vectors.py).")
+optional SoT-LLM hybrid semantic vector index (passage-vectors.py).")
+
+(defun resolve-llm-script (script-name)
+  "Locate an optional SoT-LLM helper script via SOT_LLM_DIR, sibling ../SoT-LLM,
+or local scripts/ fallback. Returns a namestring or NIL when running purely offline."
+  (let* ((env-dir (uiop:getenv "SOT_LLM_DIR"))
+         (root-env (uiop:getenv "SOT_ROOT_DIR"))
+         (base-dir (if (and root-env (plusp (length root-env)))
+                       (uiop:ensure-directory-pathname root-env)
+                       *default-pathname-defaults*))
+         (candidates
+           (if (and env-dir (plusp (length env-dir)))
+               (list (merge-pathnames (format nil "scripts/~A" script-name)
+                                      (uiop:ensure-directory-pathname env-dir)))
+               (list
+                (merge-pathnames (format nil "../SoT-LLM/scripts/~A" script-name)
+                                 base-dir)
+                (merge-pathnames (format nil "scripts/~A" script-name)
+                                 base-dir)))))
+    (dolist (p candidates nil)
+      (let ((found (probe-file p)))
+        (when found
+          (return (namestring found)))))))
 
 (defun sync-passage-vector-upsert (slug title text)
   "Best-effort upsert of a passage into the hybrid semantic vector index."
   (when (and *enable-semantic-vectors* (lmdb-store-p (ensure-store)))
-    (handler-case
-        (uiop:run-program
-         (list "python3" "scripts/passage-vectors.py" "upsert" slug title text)
-         :output nil :error-output nil :ignore-error-status t)
-      (error () nil))))
+    (let ((script (resolve-llm-script "passage-vectors.py")))
+      (when script
+        (handler-case
+            (uiop:run-program
+             (list "python3" script "upsert" slug title text)
+             :output nil :error-output nil :ignore-error-status t)
+          (error () nil))))))
 
 (defun sync-passage-vector-delete (slug)
   "Best-effort delete of a passage from the hybrid semantic vector index."
   (when (and *enable-semantic-vectors* (lmdb-store-p (ensure-store)))
-    (handler-case
-        (uiop:run-program
-         (list "python3" "scripts/passage-vectors.py" "delete" slug)
-         :output nil :error-output nil :ignore-error-status t)
-      (error () nil))))
+    (let ((script (resolve-llm-script "passage-vectors.py")))
+      (when script
+        (handler-case
+            (uiop:run-program
+             (list "python3" script "delete" slug)
+             :output nil :error-output nil :ignore-error-status t)
+          (error () nil))))))
 
 (defun query-passage-vectors (query &key (limit 5))
   "Query the hybrid semantic vector index. Returns alist ((slug . score-0-to-100) ...)."
   (when (and *enable-semantic-vectors* (lmdb-store-p (ensure-store)))
-    (handler-case
-        (let ((out (uiop:run-program
-                    (list "python3" "scripts/passage-vectors.py" "search" "--sexp"
-                          "--limit" (princ-to-string limit) query)
-                    :output :string :error-output nil :ignore-error-status t)))
-          (when (and out (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) out))))
-            (with-standard-io-syntax
-              (let ((*read-eval* nil)
-                    (*package* (find-package '#:source-of-truth)))
-                (read-from-string out)))))
-      (error () nil))))
+    (let ((script (resolve-llm-script "passage-vectors.py")))
+      (when script
+        (handler-case
+            (let ((out (uiop:run-program
+                        (list "python3" script "search" "--sexp"
+                              "--limit" (princ-to-string limit) query)
+                        :output :string :error-output nil :ignore-error-status t)))
+              (when (and out (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) out))))
+                (with-standard-io-syntax
+                  (let ((*read-eval* nil)
+                        (*package* (find-package '#:source-of-truth)))
+                    (read-from-string out)))))
+          (error () nil))))))
 
 (defun note (topic text &key (title nil) (source :user) (url "")
                              (trust nil) (verified t)
