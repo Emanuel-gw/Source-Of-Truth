@@ -429,7 +429,11 @@ Returns a list of (entity-id :types (...) :description ...)."
              (progn
                (when stream
                  (format stream "~&[Router] Not in local passages -> multi-source online synthesis for ~S...~%" topic))
-               (values (verify (format nil "What is ~A?" topic) :apply nil :stream stream) :online)))))
+               (let ((online-q (if (or (search " " english-question)
+                                       (find #\? english-question))
+                                   english-question
+                                   (format nil "What is ~A?" topic))))
+                 (values (verify online-q :apply nil :stream stream) :online))))))
       (otherwise
        (if (string-equal p "UNKNOWN")
            (let ((local-passages (lookup topic :limit 2 :stream nil)))

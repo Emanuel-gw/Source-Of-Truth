@@ -16,6 +16,8 @@ science.org        95
 who.int            90
 cdc.gov            90
 nih.gov            90
+nhs.uk             90
+mayoclinic.org     90
 arxiv.org          90
 britannica.com     90
 wikidata.org       85
