@@ -779,24 +779,34 @@ def _llm_json_call(system_prompt: str, user_prompt: str, schema_name: str, schem
 
 def plan_research_queries(claim: str) -> tuple[str, list[str]]:
     """Stateless reasoning step: identify entities/concepts and split complex
-    questions into 1-3 focused plain-text web search sub-queries."""
+    questions into 1-3 focused plain-text web search sub-queries.
+    Includes a deterministic lexical sanity guard so a 3B model can NEVER
+    parrot an off-topic example (e.g., searching Pluto for a bread question)."""
     system_prompt = (
-        "You are a stateless search planner. Identify the key entities, franchise/domain "
-        "context, and concepts in the user's question, then output 1 to 3 short, clean web "
-        "search queries to gather facts about them.\n"
-        "Examples:\n"
-        "- 'pluto is-a planet' -> thought: 'Check current IAU classification of Pluto.', sub_queries: ['Pluto dwarf planet IAU']\n"
-        "- 'Do Palicos pass the Harkness test?' -> thought: 'Palicos are sentient Felyne companions from Monster Hunter; Harkness test checks intelligence, communication, and maturity.', sub_queries: ['Palico Felyne Monster Hunter', 'Harkness test']\n"
-        "- 'What is Silicon Dangling Bonds?' -> thought: 'Look up silicon dangling bonds in semiconductor surface physics.', sub_queries: ['Silicon dangling bonds']\n"
-        "Respond ONLY with valid JSON matching the schema."
+        "You are a stateless search planner. Read ONLY the user's QUESTION below. "
+        "Identify the exact entities/concepts in THAT question, and output 1 to 3 short, "
+        "clean web search queries strictly about the user's QUESTION. "
+        "Never invent unrelated topics. Respond ONLY with valid JSON matching the schema."
     )
+    fallback_q = clean_keyword_query(claim) or claim
+    claim_kws = content_keywords(claim)
     try:
         res = _llm_json_call(system_prompt, f"QUESTION: {claim}", "research_plan", PLAN_SCHEMA, max_tokens=180)
         thought = sanitize_plain_text(res.get("thought") or "")
-        sqs = [s.strip() for s in (res.get("sub_queries") or []) if s and s.strip()]
-        return thought, (sqs[:3] if sqs else [claim])
+        sqs = [
+            re.sub(r"_+", " ", s).strip()
+            for s in (res.get("sub_queries") or [])
+            if s and s.strip()
+        ][:3]
+        # Deterministic sanity check: planned sub_queries MUST cover >= 50% of claim keywords!
+        if claim_kws and sqs:
+            joined = " ".join(sqs).lower()
+            matched = sum(1 for kw in claim_kws if keyword_in_text(kw, joined))
+            if matched < max(1, (len(claim_kws) + 1) // 2):
+                return thought, [fallback_q]
+        return thought, (sqs if sqs else [fallback_q])
     except Exception:
-        return "", [claim]
+        return "", [fallback_q]
 
 
 def sanitize_page_body(raw: str) -> str:
