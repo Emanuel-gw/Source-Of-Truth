@@ -39,16 +39,21 @@ MODEL_PATH="${SOT_LLM_MODEL:-$ROOT_DIR/runner/models/Dolphin3.0-Llama3.2-3B-Q4_K
 
 CHECK_ONLY=0
 NO_WEB=0
-for arg in "$@"; do
-  case "$arg" in
-    --check-only) CHECK_ONLY=1 ;;
-    --no-web)     NO_WEB=1 ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check-only) CHECK_ONLY=1; shift ;;
+    --no-web)     NO_WEB=1; shift ;;
+    --model|-m)
+      RESOLVED="$(python3 -c 'import sys, importlib.util; spec=importlib.util.spec_from_file_location("mm", sys.argv[1]); mm=importlib.util.module_from_spec(spec); spec.loader.exec_module(mm); m=mm.resolve_model(sys.argv[2]); print(m["path"] if m else sys.argv[2])' "$ROOT_DIR/scripts/model-manager.py" "${2:-}")"
+      MODEL_PATH="$RESOLVED"
+      shift 2
+      ;;
     -h|--help)
       sed -n '2,28p' "$0"
       exit 0
       ;;
     *)
-      echo "[Boot] Unknown option: $arg" >&2
+      echo "[Boot] Unknown option: $1" >&2
       exit 1
       ;;
   esac

@@ -51,6 +51,7 @@
   (format t "  resolve <id> by trust            Auto-resolve conflict #id using source trust~%")
   (format t "  save <file> / load <file>        Save or load a portable .lisp snapshot~%")
   (format t "  backup <file> / restore <file>   Export/import ONLY your personal layer (passages/rules/trust)~%")
+  (format t "  model [name|index]               List installed GGUF models or switch llama-server on the fly~%")
   (format t "  (<lisp-form>)                    Run any raw Lisp expression directly~%")
   (format t "  quit / exit                      Close KB cleanly and exit~%~%"))
 
@@ -403,6 +404,17 @@ When :READ-ONLY T, all mutating verbs and :APPLY/:SAVE flags are rejected."
          (if (zerop (length rest))
              (format t "~&Usage: restore <personal-backup-file.lisp>~%")
              (import-personal-layer rest :stream t)))
+        ((string-equal cmd "model")
+         (if (zerop (length rest))
+             (let ((out (uiop:run-program '("python3" "scripts/model-manager.py" "list")
+                                          :output :string :ignore-error-status t)))
+               (write-string out))
+             (if read-only
+                 (format t "~&[Forbidden] Switching models is disabled in read-only mode.~%")
+                 (let ((out (uiop:run-program (list "python3" "scripts/model-manager.py" "switch" rest)
+                                              :output :string :error-output :output
+                                              :ignore-error-status t)))
+                   (write-string out)))))
         (t
          (format t "~&Unknown command ~S. Type 'help' for a list of commands.~%" cmd))))))
 

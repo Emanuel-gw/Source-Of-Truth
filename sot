@@ -2,14 +2,32 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KB_PATH="${1:-$DIR/data/wikidata-full.lmdb/}"
+KB_PATH="$DIR/data/wikidata-full.lmdb/"
 LLM_PORT="${SOT_LLM_PORT:-8089}"
-MODEL_PATH="${SOT_LLM_MODEL:-$DIR/runner/models/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf}"
+MODEL_ARG=""
 
-# Auto-warm the local stateless LLM runner in the background if installed and not yet running
-if [ -x "$DIR/runner/bin/llama-server" ] && [ -f "$MODEL_PATH" ] && command -v curl >/dev/null 2>&1; then
-  if ! curl -sf "http://127.0.0.1:$LLM_PORT/health" >/dev/null 2>&1; then
-    nohup bash "$DIR/runner/start-runner.sh" "$MODEL_PATH" >>"$DIR/runner/llama-server.log" 2>&1 &
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --model|-m)
+      MODEL_ARG="${2:-}"
+      shift 2
+      ;;
+    *)
+      KB_PATH="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ -n "$MODEL_ARG" ]; then
+  python3 "$DIR/scripts/model-manager.py" switch "$MODEL_ARG"
+else
+  MODEL_PATH="${SOT_LLM_MODEL:-$DIR/runner/models/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf}"
+  # Auto-warm the local stateless LLM runner in the background if installed and not yet running
+  if [ -x "$DIR/runner/bin/llama-server" ] && [ -f "$MODEL_PATH" ] && command -v curl >/dev/null 2>&1; then
+    if ! curl -sf "http://127.0.0.1:$LLM_PORT/health" >/dev/null 2>&1; then
+      nohup bash "$DIR/runner/start-runner.sh" "$MODEL_PATH" >>"$DIR/runner/llama-server.log" 2>&1 &
+    fi
   fi
 fi
 

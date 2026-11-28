@@ -263,6 +263,9 @@
       </div>
     </div>
     <div class="status-row">
+      <select id="model-select" class="pill" style="cursor:pointer; outline:none;" title="Switch local GGUF model">
+        <option>Model: loading…</option>
+      </select>
       <span id="db-pill" class="pill">LMDB: connecting…</span>
       <span id="llm-pill" class="pill">LLM: checking…</span>
       <span class="pill ok">Read-Only Safe</span>
@@ -392,6 +395,38 @@
       });
     });
 
+    function renderMarkdown(md) {
+      const lines = esc(md || "").split(/\r?\n/);
+      let html = "";
+      let inList = false;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) {
+          if (inList) { html += "</ul>"; inList = false; }
+          continue;
+        }
+        const fmt = line.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+        if (fmt.startsWith("### ")) {
+          if (inList) { html += "</ul>"; inList = false; }
+          html += `<h4 style="margin:10px 0 4px; color:#c9d8ff; font-size:0.95rem;">${fmt.slice(4)}</h4>`;
+        } else if (fmt.startsWith("## ")) {
+          if (inList) { html += "</ul>"; inList = false; }
+          html += `<h3 style="margin:12px 0 5px; color:#dce6ff; font-size:1.0rem;">${fmt.slice(3)}</h3>`;
+        } else if (/^[-*]\s+/.test(fmt)) {
+          if (!inList) { html += `<ul style="margin:4px 0 8px 18px;">`; inList = true; }
+          html += `<li style="margin:2px 0;">${fmt.replace(/^[-*]\s+/, "")}</li>`;
+        } else if (/^\d+\.\s+/.test(fmt)) {
+          if (inList) { html += "</ul>"; inList = false; }
+          html += `<div style="margin:4px 0 4px 6px;">${fmt}</div>`;
+        } else {
+          if (inList) { html += "</ul>"; inList = false; }
+          html += `<p style="margin:5px 0;">${fmt}</p>`;
+        }
+      }
+      if (inList) html += "</ul>";
+      return html;
+    }
+
     function parseBotOutput(raw) {
       const lines = raw.split(/\r?\n/);
       const res = {
@@ -411,8 +446,17 @@
 
       if (raw.includes("=== Stateless Multi-Source Verification:")) {
         res.kind = "consensus";
+        let inSummary = false;
+        const summaryLines = [];
         for (const line of lines) {
           const t = line.trim();
+          if (t.startsWith("Sources checked") || t.startsWith("Sources consulted") || t.startsWith("[Applied]") || t.startsWith("[Saved") || t.startsWith("[Skipped")) {
+            inSummary = false;
+          }
+          if (inSummary) {
+            summaryLines.push(line);
+            continue;
+          }
           if (t.startsWith("[Router]") || t.startsWith("[Smart]")) res.router = t;
           else if (t.startsWith("Reasoning:")) res.reasoning = t.slice(10).trim();
           else if (t.startsWith("Verdict:")) res.verdict = t.slice(8).trim();
@@ -420,8 +464,11 @@
           else if (t.startsWith("Primary:")) res.primary = t.slice(8).trim();
           else if (t.startsWith("URL:")) res.primaryUrl = t.slice(4).trim();
           else if (t.startsWith("Quote:")) res.quote = t.slice(6).trim().replace(/^"|"$/g, "");
-          else if (t.startsWith("Summary:")) res.summary = t.slice(8).trim();
-          else {
+          else if (t.startsWith("Summary:")) {
+            inSummary = true;
+            const first = t.slice(8).trim();
+            if (first) summaryLines.push(first);
+          } else {
             const m = t.match(/^-\s+\[(VERIFIED|UNVERIFIED)\]\s+([^\s]+)\s+\(trust=(\d+)\)\s+->\s+([^\s|]+)(?:\s*\|\s*(.+))?$/);
             if (m) {
               res.sources.push({
@@ -434,6 +481,7 @@
             }
           }
         }
+        res.summary = summaryLines.join("\n").trim();
         return res;
       }
 
@@ -486,7 +534,7 @@
           <span class="pill ${pillCls}">${esc(parsed.consensus)}</span>
           ${parsed.primary ? `<span class="pill">Primary: ${esc(parsed.primary)}</span>` : ""}
         `;
-        if (parsed.summary) bodyHtml += `<div class="summary-text">${esc(parsed.summary)}</div>`;
+        if (parsed.summary) bodyHtml += `<div class="summary-text">${renderMarkdown(parsed.summary)}</div>`;
         if (parsed.quote) bodyHtml += `<div class="quote-box">“${esc(parsed.quote)}”</div>`;
         if (parsed.reasoning) bodyHtml += `<div class="reasoning-box"><b>Reasoning:</b> ${esc(parsed.reasoning)}</div>`;
 
@@ -671,6 +719,42 @@
       }
     });
 
+    const modelSelect = document.getElementById("model-select");
+
+    async function refreshModels() {
+      try {
+        const res = await fetch("/api/models");
+        const data = await res.json();
+        if (!data.ok || !data.models) return;
+        modelSelect.innerHTML = data.models.map(m =>
+          `<option value="${esc(m.name)}" ${m.name === data.active ? "selected" : ""}>${esc(m.name.replace(/\.gguf$/i, ""))} (${m.size_gb} GB)</option>`
+        ).join("");
+        modelSelect.disabled = !data.can_switch;
+      } catch {}
+    }
+
+    modelSelect.addEventListener("change", async () => {
+      const target = modelSelect.value;
+      modelSelect.disabled = true;
+      llmPill.textContent = `Switching to ${target.replace(/\.gguf$/i, "")}…`;
+      llmPill.className = "pill warn";
+      try {
+        const res = await fetch("/api/model", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: target }),
+        });
+        const data = await res.json();
+        if (!data.ok) alert("Model switch failed: " + (data.error || res.status));
+      } catch (e) {
+        alert("Model switch error: " + e);
+      } finally {
+        await refreshModels();
+        await refreshStatus();
+      }
+    });
+
+    refreshModels();
     refreshStatus();
     setInterval(refreshStatus, 15000);
   </script>

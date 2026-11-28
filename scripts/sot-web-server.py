@@ -139,7 +139,7 @@ def auto_warm_llm():
             subprocess.Popen(["bash", start_sh], stdout=log_f, stderr=log_f, start_new_session=True)
 
 
-def make_handler(worker: SotWorker):
+def make_handler(worker: SotWorker, allow_model_switch: bool = False):
     class SotHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             sys.stderr.write(f"[HTTP] {self.address_string()} - {fmt % args}\n")
@@ -174,10 +174,46 @@ def make_handler(worker: SotWorker):
             elif self.path == "/api/passages":
                 out = worker.run("passages")
                 self.send_json(200, {"ok": True, "output": out})
+            elif self.path == "/api/models":
+                try:
+                    out = subprocess.check_output(
+                        ["python3", os.path.join(ROOT_DIR, "scripts", "model-manager.py"), "list", "--json"],
+                        text=True, timeout=5,
+                    )
+                    d = json.loads(out)
+                    d["can_switch"] = allow_model_switch
+                    self.send_json(200, d)
+                except Exception as e:
+                    self.send_json(500, {"ok": False, "error": str(e)})
             else:
                 self.send_json(404, {"ok": False, "error": "Not found"})
 
         def do_POST(self):
+            if self.path == "/api/model":
+                if not allow_model_switch:
+                    self.send_json(403, {"ok": False, "error": "Model switching over HTTP is disabled on non-loopback hosts (pass --allow-model-switch to enable)."})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > 4096:
+                        raise ValueError("Invalid body size")
+                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                    target = str(data.get("model", "")).strip()
+                    if not target:
+                        raise ValueError("Missing model name")
+                except Exception:
+                    self.send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                    return
+                try:
+                    out = subprocess.check_output(
+                        ["python3", os.path.join(ROOT_DIR, "scripts", "model-manager.py"), "switch", target, "--json"],
+                        text=True, timeout=90,
+                    )
+                    res = json.loads(out)
+                    self.send_json(200 if res.get("ok") else 400, res)
+                except Exception as e:
+                    self.send_json(500, {"ok": False, "error": str(e)})
+                return
             if self.path != "/api/query":
                 self.send_json(404, {"ok": False, "error": "Not found"})
                 return
@@ -245,12 +281,18 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (use 0.0.0.0 for LAN access)")
     parser.add_argument("--port", type=int, default=8090, help="HTTP port (default: 8090)")
     parser.add_argument("--db", default=DEFAULT_DB, help="Path to LMDB database directory")
+    parser.add_argument("--model", default=None, help="GGUF model filename/substring to switch llama-server to on startup")
+    parser.add_argument("--allow-model-switch", action="store_true", help="Allow switching LLM models over HTTP on non-loopback hosts")
     args = parser.parse_args()
 
-    auto_warm_llm()
+    if args.model:
+        subprocess.run(["python3", os.path.join(ROOT_DIR, "scripts", "model-manager.py"), "switch", args.model], check=False)
+    else:
+        auto_warm_llm()
+    allow_switch = bool(args.allow_model_switch or args.host in ("127.0.0.1", "localhost"))
     print(f"Loading Source of Truth LMDB: {args.db} ...", flush=True)
     worker = SotWorker(args.db)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(worker))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(worker, allow_model_switch=allow_switch))
     server.daemon_threads = True
 
     def _handle_sigterm(_signum, _frame):
