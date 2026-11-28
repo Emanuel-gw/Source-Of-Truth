@@ -813,11 +813,24 @@ def sanitize_page_body(raw: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _is_deep_article_url(url: str) -> bool:
+    """Return True if URL points to a specific article/recipe/guide page,
+    not a bare domain homepage like https://www.nature.com/ from RSS."""
+    try:
+        path = (urllib.parse.urlparse(url).path or "").strip("/")
+        return len(path) >= 4
+    except Exception:
+        return False
+
+
 def enrich_guide_evidence(evidence: list[dict]) -> list[dict]:
     """For GUIDE / EXPLAIN queries, safely fetch plain-text body content (SSRF-guarded,
-    redirects blocked, 256 KiB cap, zero execution) for up to 2 short-snippet sources
-    so the LLM sees actual steps, ingredients, or full explanations."""
-    targets = [ev for ev in evidence if len(ev.get("text", "")) < 550 and ev.get("url")][:2]
+    redirects blocked, 256 KiB cap, zero execution) for up to 2 deep article/recipe
+    URLs (skipping bare domain homepages) so the LLM sees actual steps & details."""
+    targets = [
+        ev for ev in evidence
+        if len(ev.get("text", "")) < 650 and _is_deep_article_url(ev.get("url", ""))
+    ][:2]
     if not targets:
         return evidence
 
@@ -827,7 +840,7 @@ def enrich_guide_evidence(evidence: list[dict]) -> list[dict]:
             return
         body = sanitize_page_body(raw)
         if len(body) > len(ev.get("text", "")) + 100:
-            ev["text"] = f"{ev['title']}. {body}"[:1400]
+            ev["text"] = f"{ev['title']}. {body}"[:1800]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futs = [pool.submit(_fetch, ev) for ev in targets]
@@ -849,7 +862,7 @@ def evaluate_multi_source(claim: str, thought: str, evidence: list[dict]) -> tup
         evidence = enrich_guide_evidence(evidence)
     schema = build_multi_verdict_schema(is_wh, len(evidence), is_guide=guide_mode)
 
-    snippet_limit = 750 if guide_mode else 320
+    snippet_limit = 1000 if guide_mode else 320
     blocks = []
     for idx, ev in enumerate(evidence):
         tier = "VERIFIED" if ev["verified"] else "UNVERIFIED"
@@ -878,8 +891,10 @@ def evaluate_multi_source(claim: str, thought: str, evidence: list[dict]) -> tup
         )
 
     summary_instr = (
-        "Write a clear, structured, helpful multi-sentence guide or explanation in summary (up to ~1000 chars, "
-        "including key steps, causes, or details grounded in the sources; for health topics note it is general info, not medical advice)."
+        "Write a detailed, practical, step-by-step guide or explanation in summary (500-1100 chars) using "
+        "numbered steps or clear sections (e.g., Ingredients + 1) Mix 2) Knead 3) Rise 4) Bake, or Causes + Solutions) "
+        "grounded in the fetched sources. Set valid_from and valid_to to null. "
+        "(For health topics, note it is general info, not medical advice.)"
         if guide_mode
         else "Synthesize all relevant sources together in summary (1-2 clear sentences)."
     )
@@ -944,8 +959,8 @@ def evaluate_multi_source(claim: str, thought: str, evidence: list[dict]) -> tup
         "evidence_quote": raw.get("evidence_quote", ""),
         "summary": raw.get("summary", ""),
         "final_verdict": raw.get("final_verdict", "UNCERTAIN"),
-        "valid_from": raw.get("valid_from"),
-        "valid_to": raw.get("valid_to"),
+        "valid_from": None if guide_mode else raw.get("valid_from"),
+        "valid_to": None if guide_mode else raw.get("valid_to"),
     }
     return per_source, meta
 
