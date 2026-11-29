@@ -33,7 +33,7 @@ def fetch_batch(qids: list[str]):
         "action": "wbgetentities",
         "ids": "|".join(qids),
         "props": "labels",
-        "languages": "en",
+        "languages": "en|mul",
         "format": "json",
     })
     req = urllib.request.Request(
@@ -43,9 +43,10 @@ def fetch_batch(qids: list[str]):
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     for qid, ent in data.get("entities", {}).items():
-        en = ent.get("labels", {}).get("en", {}).get("value")
-        if en:
-            slug = slugify(en)
+        labels = ent.get("labels", {})
+        val = labels.get("en", {}).get("value") or labels.get("mul", {}).get("value")
+        if val:
+            slug = slugify(val)
             if slug:
                 print(f"{qid}\t{slug}")
 

@@ -266,28 +266,126 @@ on it. Re-checks :UNLESS rules in case forgetting an exception restores a defaul
 ;;; B. Query, Provenance & Disambiguation Verbs
 ;;; --------------------------------------------------------------------------
 
+(defparameter *wikidata-pid-to-custom-predicate*
+  '(("P31"   . "IS-A")
+    ("P279"  . "SUBCLASS-OF")
+    ("P171"  . "SUBCLASS-OF")
+    ("P131"  . "LOCATED-IN")
+    ("P17"   . "COUNTRY")
+    ("P36"   . "CAPITAL")
+    ("P30"   . "CONTINENT")
+    ("P397"  . "ORBITS")
+    ("P27"   . "CITIZEN-OF")
+    ("P106"  . "OCCUPATION")
+    ("P19"   . "BIRTHPLACE")
+    ("P50"   . "AUTHOR")
+    ("P361"  . "PART-OF")
+    ("P527"  . "HAS-PART")
+    ("P1086" . "ATOMIC-NUMBER")
+    ("P246"  . "ELEMENT-SYMBOL"))
+  "Reverse map from Wikidata P<N> codes to the 15 custom predicate symbols used by the bulk loader.")
+
+(defun wikidata-pid-symbol-p (atom)
+  "Return T if ATOM is a bare Wikidata property symbol P<digits>."
+  (and (symbolp atom)
+       (not (keywordp atom))
+       (let ((name (symbol-name atom)))
+         (and (>= (length name) 2)
+              (char= (char name 0) #\P)
+              (every #'digit-char-p (subseq name 1))))))
+
+(defun qid-numeric-order-p (a b)
+  "Sort comparator placing canonical Q<N>/P<N> entities in numeric QID order
+(Q2 before Q753 before Q103898973) rather than lexicographic string order."
+  (let ((sa (if (symbolp a) (symbol-name a) (prin1-to-string a)))
+        (sb (if (symbolp b) (symbol-name b) (prin1-to-string b))))
+    (let ((qa (and (wikidata-id-symbol-p a) (parse-integer sa :start 1)))
+          (qb (and (wikidata-id-symbol-p b) (parse-integer sb :start 1))))
+      (cond
+        ((and qa qb) (< qa qb))
+        (qa t)
+        (qb nil)
+        (t (string< sa sb))))))
+
+(defun hyphenate-label-atom (term)
+  "If TERM is a symbol whose name contains whitespace (e.g. |ALBERT EINSTEIN|),
+return the hyphenated slug symbol ALBERT-EINSTEIN; otherwise return TERM."
+  (if (and (symbolp term) (not (keywordp term)) (find #\Space (symbol-name term)))
+      (let* ((raw (symbol-name term))
+             (out (with-output-to-string (s)
+                    (let ((prev-dash t))
+                      (loop for ch across raw do
+                        (cond
+                          ((or (alphanumericp ch) (char= ch #\-))
+                           (write-char ch s)
+                           (setf prev-dash (char= ch #\-)))
+                          ((not prev-dash)
+                           (write-char #\- s)
+                           (setf prev-dash t))))))))
+        (let ((trimmed (string-trim '(#\-) out)))
+          (if (plusp (length trimmed))
+              (intern trimmed *sot-package*)
+              term)))
+      term))
+
 (defun resolve-entity-candidates (term)
   "Resolve a human term like PARIS or MERCURY to its canonical entity ID(s).
-Checks both direct existence and (?id LABEL term) via the Label DB.
+Bare Wikidata IDs (Q<N>/P<N>) that exist directly in the store resolve strictly
+to themselves so Q2 (Earth) is never polluted by unrelated entities labeled \"Q2\".
 Returns a non-empty list of candidate atoms."
   (if (or (variable-p term) (numberp term) (stringp term))
       (list term)
-      (let* ((label-pred (normalize-atom "LABEL"))
-             (by-label (mapcar #'first (store-query-triples :any label-pred term)))
-             (direct-p (or (store-any-triple-with-s-p term)
-                           (store-any-triple-with-o-p term)))
-             (cands (remove-duplicates
-                     (if direct-p (cons term by-label) by-label)
-                     :test #'equal)))
-        (if cands cands (list term)))))
+      (let* ((direct-p (or (store-any-triple-with-s-p term)
+                           (store-any-triple-with-o-p term))))
+        ;; Bare canonical QID/PID that exists directly: never mix with label matches!
+        (when (and direct-p (wikidata-id-symbol-p term))
+          (return-from resolve-entity-candidates (list term)))
+        (let* ((label-pred (normalize-atom "LABEL"))
+               (slug-term (hyphenate-label-atom term))
+               (by-label (or (mapcar #'first (store-query-triples :any label-pred term))
+                             (when (not (eq slug-term term))
+                               (mapcar #'first (store-query-triples :any label-pred slug-term)))))
+               (cands (remove-duplicates
+                       (if direct-p (cons term by-label) by-label)
+                       :test #'equal)))
+          (if cands cands (list term))))))
+
+(defun resolve-predicate-candidates (pred)
+  "Resolve a predicate slot to canonical predicate ID(s):
+  - Custom P<N> codes (e.g. P36) map to their custom symbol (CAPITAL) + P36.
+  - Human property names (e.g. MASS, DENSITY) resolve via Label DB to P<N> IDs
+    while retaining the raw symbol for custom/user predicates."
+  (cond
+    ((variable-p pred) (list pred))
+    ((not (symbolp pred)) (list pred))
+    (t
+     (let* ((pname (symbol-name pred))
+            (mapped (cdr (assoc pname *wikidata-pid-to-custom-predicate* :test #'string-equal))))
+       (cond
+         (mapped
+          (list (intern mapped *sot-package*) pred))
+         ((wikidata-pid-symbol-p pred)
+          (list pred))
+         (t
+          (let* ((label-pred (normalize-atom "LABEL"))
+                 (slug-pred (hyphenate-label-atom pred))
+                 (lbl-hits (or (store-query-triples :any label-pred pred)
+                               (when (not (eq slug-pred pred))
+                                 (store-query-triples :any label-pred slug-pred))))
+                 (pids (remove-if-not #'wikidata-pid-symbol-p
+                                      (mapcar #'first lbl-hits))))
+            (if pids
+                (remove-duplicates (cons pred (sort (copy-list pids) #'qid-numeric-order-p))
+                                   :test #'equal)
+                (list pred)))))))))
 
 (defun expand-pattern-by-labels (pattern)
-  "Expand a pattern's subject and object slots using label resolution.
-Predicate slot is kept canonical. Always retains the raw object atom alongside
-any label-resolved entity IDs so literal lookups like (ask ?x element-symbol Cu)
-still match even when \"CU\" is also an entity label."
+  "Expand a pattern's subject, predicate, and object slots using label resolution.
+Always retains the raw object atom alongside any label-resolved entity IDs so
+literal lookups like (ask ?x element-symbol Cu) still match even when \"CU\"
+is also an entity label."
   (let* ((s-cands (resolve-entity-candidates (first pattern)))
-         (p (second pattern))
+         (p-cands (resolve-predicate-candidates (second pattern)))
          (raw-o (third pattern))
          (o-resolved (resolve-entity-candidates raw-o))
          (o-cands (if (or (variable-p raw-o) (member raw-o o-resolved :test #'equal))
@@ -295,8 +393,9 @@ still match even when \"CU\" is also an entity label."
                       (cons raw-o o-resolved)))
          (out '()))
     (dolist (s s-cands)
-      (dolist (o o-cands)
-        (push (list s p o) out)))
+      (dolist (p p-cands)
+        (dolist (o o-cands)
+          (push (list s p o) out))))
     (nreverse out)))
 
 (defun ask-patterns-smart (patterns &optional (bindings-list (list '()))
@@ -311,7 +410,7 @@ blowups on double-ambiguous labels."
         (with-lit-txn (store :read-only t)
           (let* ((pat0 (first patterns))
                  (s-cands (resolve-entity-candidates (first pat0)))
-                 (p (second pat0))
+                 (p-cands (resolve-predicate-candidates (second pat0)))
                  (raw-o (third pat0))
                  (o-resolved (resolve-entity-candidates raw-o))
                  (o-cands (if (or (variable-p raw-o) (member raw-o o-resolved :test #'equal))
@@ -330,15 +429,16 @@ blowups on double-ambiguous labels."
                     (dolist (oc o-cands) (setf (gethash oc o-set) t))
                     (dolist (bindings bindings-list)
                       (dolist (s s-cands)
-                        (let ((open-pat (list s p (normalize-atom "?__O__"))))
-                          (dolist (fact (backward-match-pattern open-pat bindings store))
-                            (when (or (gethash (third fact) o-set)
-                                      (some (lambda (oc) (literal-atom-equal-p (third fact) oc))
-                                            o-cands))
-                              (multiple-value-bind (new-bindings matched-p)
-                                  (match-triple (list s p (third fact)) fact bindings)
-                                (when matched-p
-                                  (emit-binding new-bindings)))))))))
+                        (dolist (p p-cands)
+                          (let ((open-pat (list s p (normalize-atom "?__O__"))))
+                            (dolist (fact (backward-match-pattern open-pat bindings store))
+                              (when (or (gethash (third fact) o-set)
+                                        (some (lambda (oc) (literal-atom-equal-p (third fact) oc))
+                                              o-cands))
+                                (multiple-value-bind (new-bindings matched-p)
+                                    (match-triple (list s p (third fact)) fact bindings)
+                                  (when matched-p
+                                    (emit-binding new-bindings))))))))))
                   ;; Standard expansion
                   (let ((cand-pats (expand-pattern-by-labels pat0)))
                     (dolist (bindings bindings-list)
@@ -391,16 +491,25 @@ trust scores and temporal validity). Pass :AT <year/timestamp> for historical pr
 (defun find-entity (label-or-name &key (stream nil))
   "Phase 2 Entity Disambiguation: find all canonical entities matching
 LABEL-OR-NAME (via (?id label <name>) or direct entity existence).
+Normalizes spaces to hyphens (so \"Albert Einstein\" matches ALBERT-EINSTEIN),
+resolves bare Q<N>/P<N> directly without label pollution, and sorts matches
+in canonical numeric QID order.
 Returns a list of (entity-id :types (...) :description ...)."
   (let* ((*package* *sot-package*)
          (norm (normalize-atom label-or-name))
+         (slug-norm (hyphenate-label-atom norm))
          (label-pred (normalize-atom "LABEL"))
          (is-a-pred (normalize-atom "IS-A"))
          (desc-pred (normalize-atom "DESCRIPTION"))
-         (by-label (mapcar #'first (store-query-triples :any label-pred norm)))
-         (direct (when (store-any-triple-with-s-p norm) (list norm)))
-         (ids (sort (remove-duplicates (append by-label direct) :test #'equal)
-                    #'string< :key #'prin1-to-string))
+         (direct (when (or (store-any-triple-with-s-p norm)
+                           (store-any-triple-with-o-p norm))
+                   (list norm)))
+         (by-label (unless (and direct (wikidata-id-symbol-p norm))
+                     (or (mapcar #'first (store-query-triples :any label-pred norm))
+                         (when (not (eq slug-norm norm))
+                           (mapcar #'first (store-query-triples :any label-pred slug-norm))))))
+         (ids (sort (remove-duplicates (append direct by-label) :test #'equal)
+                    #'qid-numeric-order-p))
          (entries
            (mapcar (lambda (id)
                      (let ((types (mapcar #'third (store-query-triples id is-a-pred :any)))

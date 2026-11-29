@@ -145,11 +145,15 @@ def main():
 
     t_count = 0
     l_count = 0
+    l_mul_count = 0
     lit_count = 0
     lpos_count = 0
     desc_count = 0
     skipped_bloat = 0
     lines_seen = 0
+    cur_label_eid = -1
+    cur_label_has_en = False
+    cur_label_mul_slug = ""
     t0 = time.time()
     next_report = 25_000_000
 
@@ -292,16 +296,34 @@ def main():
                                 litout.write(f"{s_id:016X}\t{p_id:016X}\tU\t{uri}\n")
                                 lit_count += 1
 
-            # 2. English Labels (for BOTH Q<N> entities AND P<N> properties!)
+            # 2. English + Multilingual (@mul) Labels (for BOTH Q<N> entities AND P<N> properties!)
+            # Wikidata truthy N-Triples groups lines by subject; prefer @en over @mul when both exist.
             elif pred_uri == LABEL_PRED:
                 rest = line[sp2 + 1 :]
-                if rest.startswith('"') and '"@en .' in rest:
-                    end_q = rest.rfind('"@en .')
-                    if end_q > 1:
-                        slug = slugify(unescape_nt(rest[1:end_q]))
-                        if slug:
-                            lout.write(f"{s_id:016X}\t{slug}\n")
-                            l_count += 1
+                if rest.startswith('"'):
+                    is_en = '"@en .' in rest
+                    is_mul = (not is_en) and ('"@mul .' in rest)
+                    if is_en or is_mul:
+                        if s_id != cur_label_eid:
+                            if cur_label_eid >= 0 and (not cur_label_has_en) and cur_label_mul_slug:
+                                lout.write(f"{cur_label_eid:016X}\t{cur_label_mul_slug}\n")
+                                l_count += 1
+                                l_mul_count += 1
+                            cur_label_eid = s_id
+                            cur_label_has_en = False
+                            cur_label_mul_slug = ""
+                        marker = '"@en .' if is_en else '"@mul .'
+                        end_q = rest.rfind(marker)
+                        if end_q > 1:
+                            slug = slugify(unescape_nt(rest[1:end_q]))
+                            if slug:
+                                if is_en:
+                                    lout.write(f"{s_id:016X}\t{slug}\n")
+                                    l_count += 1
+                                    cur_label_has_en = True
+                                    cur_label_mul_slug = ""
+                                elif not cur_label_has_en and not cur_label_mul_slug:
+                                    cur_label_mul_slug = slug
 
             # 3. English Descriptions (for Q<N> & P<N> -> desc-i2d)
             elif dout is not None and pred_uri == DESC_PRED:
@@ -326,6 +348,10 @@ def main():
                 )
                 next_report += 25_000_000
     finally:
+        if cur_label_eid >= 0 and (not cur_label_has_en) and cur_label_mul_slug:
+            lout.write(f"{cur_label_eid:016X}\t{cur_label_mul_slug}\n")
+            l_count += 1
+            l_mul_count += 1
         tout.close()
         lout.close()
         if litout:
