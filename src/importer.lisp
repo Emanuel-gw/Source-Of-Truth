@@ -604,3 +604,56 @@ Existing @en labels are never overwritten."
                 added skipped dt)
         (finish-output))
       (values added skipped dt))))
+
+(defun bulk-append-aliases-l2i (in &key (chunk-size 200000)
+                                        (progress-every 5000000)
+                                        (trace t))
+  "Insert '16hexE<tab>ALIAS_SLUG' entries into labels-l2i ONLY (reverse lookup
+index), preserving canonical primary display names in labels-i2l untouched."
+  (let* ((store (ensure-store))
+         (dbi-l2i (lmdb-store-dbi-labels-l2i store))
+         (start-time (get-internal-real-time))
+         (added 0)
+         (skipped 0)
+         (next-report progress-every))
+    (loop
+      (let ((chunk-count 0))
+        (with-store-txn (store :read-only nil)
+          (let ((txn (lmdb-store-active-txn store)))
+            (loop repeat chunk-size
+                  for line = (read-line in nil nil)
+                  while line
+                  do (let ((tab (position #\Tab line)))
+                       (when (and tab (= tab 16))
+                         (let* ((eid (parse-hex-u64 line 0 16))
+                                (lbl (string-right-trim '(#\Return #\Newline)
+                                                        (subseq line 17)))
+                                (l2i-key (when (plusp (length lbl))
+                                           (make-l2i-key lbl eid))))
+                           (when l2i-key
+                             (multiple-value-bind (_existing found-p)
+                                 (lmdb-get-bytes txn dbi-l2i l2i-key)
+                               (declare (ignore _existing))
+                               (if found-p
+                                   (incf skipped)
+                                   (progn
+                                     (lmdb-put-bytes txn dbi-l2i l2i-key +empty-octets+ 0)
+                                     (incf added))))))))
+                     (incf chunk-count))))
+        (when (and trace (>= (+ added skipped) next-report))
+          (let ((dt (/ (- (get-internal-real-time) start-time)
+                       (float internal-time-units-per-second))))
+            (format t "~&[Backfill Aliases] added=~:D skipped=~:D (~,1Fs)...~%"
+                    added skipped dt)
+            (finish-output)
+            (incf next-report progress-every)))
+        (when (< chunk-count chunk-size)
+          (return))))
+    (lmdb-sync-env (lmdb-store-env store))
+    (let ((dt (/ (- (get-internal-real-time) start-time)
+                 (float internal-time-units-per-second))))
+      (when trace
+        (format t "~&[Backfill Aliases] DONE: added=~:D skipped=~:D in ~,2Fs.~%"
+                added skipped dt)
+        (finish-output))
+      (values added skipped dt))))

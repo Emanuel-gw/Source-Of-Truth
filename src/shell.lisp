@@ -162,6 +162,34 @@ and caching any missing Wikidata Q<N>/P<N> labels on demand (capped to avoid E2B
               (dolist (f shown)
                 (format t "    ~A~%" (format-triple-human f)))))))))
 
+(defun print-shell-predicates (name-str)
+  "Print ALL distinct predicates present on an entity (both entity-graph and
+literal triples) without the 50-fact truncation of INSPECT."
+  (let* ((*package* *sot-package*)
+         (norm (normalize-atom name-str))
+         (cands (resolve-entity-candidates norm)))
+    (hydrate-wikidata-labels cands)
+    (dolist (id cands)
+      (let* ((desc (store-get-description id))
+             (facts (store-query-triples id :any :any))
+             (seen (make-hash-table :test #'equal))
+             (preds '()))
+        (dolist (f facts)
+          (let ((p (second f)))
+            (unless (gethash p seen)
+              (setf (gethash p seen) t)
+              (push p preds))))
+        (hydrate-wikidata-labels preds)
+        (let ((display-preds (sort (mapcar #'entity-display-name preds) #'string<)))
+          (format t "~&Entity ~A (~D distinct predicate~:P, ~D fact~:P)~%"
+                  (entity-display-name id)
+                  (length display-preds)
+                  (length facts))
+          (when desc
+            (format t "  Description: ~A~%" desc))
+          (dolist (dp display-preds)
+            (format t "  - ~A~%" dp)))))))
+
 (defparameter *shell-write-commands*
   '("tell" "assign" "forget" "note" "forget-note"
     "rule" "except" "forbid" "learn" "resolve" "save" "load" "backup" "restore")
@@ -333,6 +361,8 @@ When :READ-ONLY T, all mutating verbs and :APPLY/:SAVE flags are rejected."
                    (when gone (mapcar #'format-triple-human gone)))))
         ((string-equal cmd "inspect")
          (print-shell-inspect rest))
+        ((or (string-equal cmd "predicates") (string-equal cmd "preds"))
+         (print-shell-predicates rest))
         ((or (string-equal cmd "find") (string-equal cmd "find-entity"))
          (print-shell-find rest))
         ((string-equal cmd "rule")
